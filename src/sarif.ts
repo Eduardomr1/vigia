@@ -76,6 +76,8 @@ const RULE_DESCRIPTIONS: Record<string, string> = {
   'conditional-assertion': 'Assertion is inside a conditional statement or loop without assertion count guard.',
   'reference-equality-on-literal': 'Assertion checks referential equality (.toBe) on an object or array literal.',
   'unreturned-promise-assertion': 'Promise chain containing assertions in a synchronous test is not returned or awaited.',
+  'swallowed-assertion-error': 'Try/catch block or chained .catch() silently swallows AssertionError without rethrowing or failing the test.',
+  'async-callback-in-sync-iterator': 'Async callback with assertions inside a synchronous iterator (.forEach/.filter/.map) is not awaited before the test ends.',
   'unjustified-suppression': 'Inline suppression comment is missing required justification reason.',
   'unused-suppression': 'Inline suppression comment does not match any active finding on the target line.',
 };
@@ -84,7 +86,7 @@ const RULE_DESCRIPTIONS: Record<string, string> = {
  * Transforms Vigía analysis findings into the OASIS SARIF v2.1.0 standard,
  * enabling seamless integration with GitHub Code Scanning alerts.
  */
-export function renderSarif(result: AnalysisResult, toolVersion = '1.8.0'): string {
+export function renderSarif(result: AnalysisResult, toolVersion = '1.9.0'): string {
   const rulesMap = new Map<string, SarifRule>();
 
   for (const f of result.findings) {
