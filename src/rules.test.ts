@@ -1,18 +1,23 @@
 import { analyzeSource } from './analyze';
 import {
+  RULE_CATALOG,
   assertionInCatch,
+  asyncCallbackInSyncIterator,
   conditionalAssertion,
   duplicateTestTitle,
   expectWithoutMatcher,
   floatingTimerAssertion,
   focusedTest,
+  getRuleById,
   identicalExpression,
   missingAwait,
   mockWithoutAssertion,
   noAssertion,
   redundantBooleanAssertion,
   referenceEqualityOnLiteral,
+  rules,
   skippedTest,
+  swallowedAssertionError,
   tautology,
   uninvokedMatcher,
   unreturnedPromiseAssertion,
@@ -2228,7 +2233,518 @@ describe('duplicateTestTitle', () => {
   });
 });
 
+describe('swallowedAssertionError', () => {
+  describe('positive cases', () => {
+    it('flags empty catch block swallowing an assertion inside try', () => {
+      const result = findings(
+        `it('checks response', async () => {
+           try {
+             const res = await fetchData();
+             expect(res.status).toBe(200);
+           } catch {}
+         });`,
+        [swallowedAssertionError],
+      );
 
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('swallowed-assertion-error');
+      expect(result[0]?.severity).toBe('P1');
+      expect(result[0]?.message).toContain('swallows AssertionError');
+      expect(result[0]?.hint).toContain('rethrow');
+    });
 
+    it('flags catch block that only logs the error after a try assertion', () => {
+      const result = findings(
+        `it('logs failure silently', () => {
+           try {
+             expect(computeTotal()).toBe(100);
+           } catch (err) {
+             console.error(err);
+           }
+         });`,
+        [swallowedAssertionError],
+      );
 
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('swallowed-assertion-error');
+      expect(result[0]?.severity).toBe('P1');
+    });
+
+    it('flags Chai assert.* and Cypress .should() swallowed by catch', () => {
+      const result = findings(
+        `it('swallows chai and cypress', () => {
+           try {
+             assert.equal(actual, 42);
+           } catch (e) {
+             logError(e);
+           }
+           try {
+             cy.get('#banner').should('be.visible');
+           } catch {
+             cleanup();
+           }
+         });`,
+        [swallowedAssertionError],
+      );
+
+      expect(result).toHaveLength(2);
+      expect(result[0]?.rule).toBe('swallowed-assertion-error');
+      expect(result[1]?.rule).toBe('swallowed-assertion-error');
+    });
+
+    it('flags callback test calling bare done() with no error argument in catch', () => {
+      const result = findings(
+        `it('swallows via bare done()', (done) => {
+           try {
+             expect(getValue()).toBe('ok');
+             done();
+           } catch (err) {
+             done();
+           }
+         });`,
+        [swallowedAssertionError],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('swallowed-assertion-error');
+    });
+
+    it('flags outer catch when inner catch rethrows assertion error', () => {
+      const result = findings(
+        `it('nested rethrow then swallow', () => {
+           try {
+             try {
+               expect(getStatus()).toBe('ok');
+             } catch (innerErr) {
+               throw innerErr;
+             }
+           } catch (outerErr) {
+             console.warn(outerErr);
+           }
+         });`,
+        [swallowedAssertionError],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('swallowed-assertion-error');
+    });
+
+    it('reports only inner catch without double-reporting outer catch when inner swallows', () => {
+      const result = findings(
+        `it('nested swallow reports once', () => {
+           try {
+             try {
+               expect(getStatus()).toBe('ok');
+             } catch (innerErr) {
+               console.warn(innerErr);
+             } finally {
+               release();
+             }
+           } catch (outerErr) {
+             console.warn(outerErr);
+           }
+         });`,
+        [swallowedAssertionError],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('swallowed-assertion-error');
+      expect(result[0]?.line).toBe(5);
+    });
+
+    it('flags chained .catch(() => {}) on async expect(...).resolves / .rejects', () => {
+      const result = findings(
+        `it('swallows async expect', async () => {
+           await expect(fetchData()).resolves.toBe(200).catch(() => {});
+           await expect(badCall()).rejects.toThrow('err').catch(function (e) {
+             console.error(e);
+           });
+         });`,
+        [swallowedAssertionError],
+      );
+
+      expect(result).toHaveLength(2);
+      expect(result[0]?.rule).toBe('swallowed-assertion-error');
+      expect(result[0]?.message).toContain('Chained .catch()');
+      expect(result[1]?.rule).toBe('swallowed-assertion-error');
+    });
+
+    it('flags chained .catch(() => {}) on Playwright async locator assertion', () => {
+      const result = findings(
+        `import { expect, test } from '@playwright/test';
+         test('hides locator failure', async ({ page }) => {
+           await expect(page.getByText('Done')).toBeVisible().catch(() => {});
+         });`,
+        [swallowedAssertionError],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('swallowed-assertion-error');
+    });
+
+    it('flags .catch() swallowing assertions inside a preceding .then() chain', () => {
+      const result = findings(
+        `it('swallows promise then assertion', async () => {
+           await fetchData()
+             .then((data) => {
+               expect(data.ok).toBe(true);
+             })
+             .catch((err) => {
+               console.error(err);
+             });
+         });`,
+        [swallowedAssertionError],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('swallowed-assertion-error');
+      expect(result[0]?.message).toContain('Chained .catch()');
+    });
+  });
+
+  describe('safe patterns (no false positives)', () => {
+    it('accepts catch block that rethrows the error', () => {
+      expect(
+        findings(
+          `it('logs and rethrows', () => {
+             try {
+               expect(getValue()).toBe(1);
+             } catch (err) {
+               console.error(err);
+               throw err;
+             }
+           });`,
+          [swallowedAssertionError],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts catch block with fail(), expect.unreachable(), or assert.fail()', () => {
+      expect(
+        findings(
+          `it('fails explicitly in catch', () => {
+             try {
+               expect(a).toBe(1);
+             } catch {
+               fail('unexpected failure');
+             }
+             try {
+               expect(b).toBe(2);
+             } catch {
+               expect.unreachable();
+             }
+             try {
+               expect(c).toBe(3);
+             } catch {
+               assert.fail('boom');
+             }
+           });`,
+          [swallowedAssertionError],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts callback test forwarding error via done(err) or done.fail(err)', () => {
+      expect(
+        findings(
+          `it('forwards via done(err)', (done) => {
+             try {
+               expect(getValue()).toBe('ok');
+               done();
+             } catch (err) {
+               done(err);
+             }
+           });
+           it('forwards via done.fail', (done) => {
+             try {
+               expect(getValue()).toBe('ok');
+               done();
+             } catch (err) {
+               done.fail(err);
+             }
+           });`,
+          [swallowedAssertionError],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts catch block or .catch() returning Promise.reject(err)', () => {
+      expect(
+        findings(
+          `it('propagates rejection', async () => {
+             try {
+               expect(await getValue()).toBe(1);
+             } catch (err) {
+               return Promise.reject(err);
+             }
+           });
+           it('propagates chained rejection', async () => {
+             await expect(fetchData()).resolves.toBe(200).catch((err) => (Promise.reject(err)));
+           });`,
+          [swallowedAssertionError],
+        ),
+      ).toEqual([]);
+    });
+
+    it('does not overlap with assertionInCatch when catch contains its own assertion', () => {
+      expect(
+        findings(
+          `it('asserts in catch', () => {
+             try {
+               expect(step()).toBe(true);
+             } catch (err) {
+               expect(err).toBeInstanceOf(CustomError);
+             }
+           });`,
+          [swallowedAssertionError],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts try/finally without catch and try/catch without assertions', () => {
+      expect(
+        findings(
+          `it('uses try/finally and cleanup try/catch', () => {
+             try {
+               expect(getValue()).toBe(1);
+             } finally {
+               cleanup();
+             }
+             try {
+               expect.hasAssertions();
+               removeTempFile();
+             } catch {
+               // ignore missing file
+             }
+           });`,
+          [swallowedAssertionError],
+        ),
+      ).toEqual([]);
+    });
+
+    it('ignores nested function or class declarations inside try block', () => {
+      expect(
+        findings(
+          `it('declares helper inside try', () => {
+             try {
+               function helper() {
+                 expect(1).toBe(2);
+               }
+               class Checker {
+                 verify() {
+                   expect(1).toBe(2);
+                 }
+               }
+               doSetup();
+             } catch {
+               // ignore setup error
+             }
+           });`,
+          [swallowedAssertionError],
+        ),
+      ).toEqual([]);
+    });
+
+    it('ignores .catch() with rethrow, non-function handler, bare .catch(), or non-assertion .then()', () => {
+      expect(
+        findings(
+          `it('safe promise chains', async () => {
+             await expect(fetchData()).resolves.toBe(200).catch((err) => {
+               throw err;
+             });
+             await expect(fetchData()).resolves.toBe(200).catch(rethrowHelper);
+             await expect(fetchData()).resolves.toBe(200).catch();
+             await fetchData().then((d) => transform(d)).catch(() => null);
+           });`,
+          [swallowedAssertionError],
+        ),
+      ).toEqual([]);
+    });
+
+    it('ignores throw nested inside inner arrow function when evaluating outer nested try', () => {
+      const result = findings(
+        `it('inner catch defines non-throwing handler with nested fn throw', () => {
+           try {
+             try {
+               expect(getStatus()).toBe('ok');
+             } catch {
+               const helper = () => {
+                 throw new Error('deferred');
+               };
+               void helper;
+             }
+           } catch {
+             console.log('outer');
+           }
+         });`,
+        [swallowedAssertionError],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.line).toBe(5);
+    });
+  });
+});
+
+describe('asyncCallbackInSyncIterator', () => {
+  describe('positive cases', () => {
+    it('flags async arrow callback with assertions inside .forEach()', () => {
+      const result = findings(
+        `it('checks all users', async () => {
+           users.forEach(async (user) => {
+             const profile = await fetchProfile(user.id);
+             expect(profile.active).toBe(true);
+           });
+         });`,
+        [asyncCallbackInSyncIterator],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('async-callback-in-sync-iterator');
+      expect(result[0]?.severity).toBe('P1');
+      expect(result[0]?.message).toContain('.forEach()');
+      expect(result[0]?.hint).toContain('Promise.all');
+    });
+
+    it('flags awaited .forEach(async ...) and async function expression callbacks', () => {
+      const result = findings(
+        `it('awaits forEach mistakenly', async () => {
+           await items.forEach(async function (item) {
+             expect(await validate(item)).toBe(true);
+           });
+         });`,
+        [asyncCallbackInSyncIterator],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('async-callback-in-sync-iterator');
+    });
+
+    it.each(['filter', 'some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex'])(
+      'flags async callback with assertions inside .%s()',
+      (method) => {
+        const result = findings(
+          `it('uses sync predicate ${method}', async () => {
+             items.${method}(async (item) => {
+               expect(await check(item)).toBe(true);
+               return true;
+             });
+           });`,
+          [asyncCallbackInSyncIterator],
+        );
+
+        expect(result).toHaveLength(1);
+        expect(result[0]?.rule).toBe('async-callback-in-sync-iterator');
+        expect(result[0]?.message).toContain(`.${method}()`);
+      },
+    );
+
+    it('flags discarded .map(async ...) and void .flatMap(async ...)', () => {
+      const result = findings(
+        `it('discards promise array', async () => {
+           items.map(async (item) => {
+             expect(await check(item)).toBe(true);
+           });
+           void items.flatMap(async (item) => {
+             expect(await check(item)).toBe(true);
+           });
+         });`,
+        [asyncCallbackInSyncIterator],
+      );
+
+      expect(result).toHaveLength(2);
+      expect(result[0]?.rule).toBe('async-callback-in-sync-iterator');
+      expect(result[0]?.message).toContain('.map()');
+      expect(result[1]?.message).toContain('.flatMap()');
+    });
+
+    it('flags directly awaited await items.map(async ...) without Promise.all', () => {
+      const result = findings(
+        `it('directly awaits promise array', async () => {
+           await (items.map(async (item) => {
+             expect(await check(item)).toBe(true);
+           }));
+         });`,
+        [asyncCallbackInSyncIterator],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('async-callback-in-sync-iterator');
+      expect(result[0]?.message).toContain('Promise.all()');
+    });
+  });
+
+  describe('safe patterns (no false positives)', () => {
+    it('accepts synchronous callbacks in .forEach(), .filter(), and .map()', () => {
+      expect(
+        findings(
+          `it('sync iterators', () => {
+             items.forEach((item) => {
+               expect(item.id).toBeDefined();
+             });
+             items.filter((item) => {
+               expect(item.active).toBe(true);
+               return item.active;
+             });
+           });`,
+          [asyncCallbackInSyncIterator],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts .map(async ...) and .flatMap(async ...) collected into Promise.all()', () => {
+      expect(
+        findings(
+          `it('awaits Promise.all properly', async () => {
+             await Promise.all(
+               items.map(async (item) => {
+                 expect(await check(item)).toBe(true);
+               }),
+             );
+             const tasks = items.flatMap(async (item) => {
+               expect(await check(item)).toBe(true);
+             });
+             await Promise.all(tasks);
+           });`,
+          [asyncCallbackInSyncIterator],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts sequential async .reduce() chains and async iterators without assertions', () => {
+      expect(
+        findings(
+          `it('sequential reduce and side-effect forEach', async () => {
+             await items.reduce(async (prev, item) => {
+               await prev;
+               expect(await check(item)).toBe(true);
+             }, Promise.resolve());
+             items.forEach(async (item) => {
+               await logAudit(item);
+             });
+           });`,
+          [asyncCallbackInSyncIterator],
+        ),
+      ).toEqual([]);
+    });
+  });
+});
+
+describe('RULE_CATALOG & getRuleById', () => {
+  it('registers all 19 AST rules with unique IDs aligned with rules array', () => {
+    expect(RULE_CATALOG).toHaveLength(19);
+    expect(rules).toHaveLength(19);
+
+    const ids = RULE_CATALOG.map((entry) => entry.id);
+    expect(new Set(ids).size).toBe(19);
+    expect(RULE_CATALOG.map((entry) => entry.rule)).toEqual(rules);
+  });
+
+  it('resolves rules by kebab-case ID and returns undefined for unknown IDs', () => {
+    expect(getRuleById('swallowed-assertion-error')).toBe(swallowedAssertionError);
+    expect(getRuleById('async-callback-in-sync-iterator')).toBe(asyncCallbackInSyncIterator);
+    expect(getRuleById('no-assertion')).toBe(noAssertion);
+    expect(getRuleById('non-existent-rule')).toBeUndefined();
+  });
+});
 
