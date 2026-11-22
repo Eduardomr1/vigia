@@ -162,4 +162,26 @@ describe('applySuppressions', () => {
     expect(findings.filter((f) => f.rule === 'conditional-assertion')).toHaveLength(0);
     expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
   });
+
+  it('suppresses swallowed-assertion-error and async-callback-in-sync-iterator with valid justification', () => {
+    const code = `
+      it('suppresses async and catch rules with reason', async () => {
+        try {
+          expect(await probe()).toBe(true);
+        // vigia-ignore-next-line swallowed-assertion-error -- intentional best-effort probe
+        } catch (err) {
+          logDiagnostic(err);
+        }
+
+        // vigia-ignore-next-line async-callback-in-sync-iterator -- fire-and-forget audit fixture
+        items.forEach(async (item) => {
+          expect(await check(item)).toBe(true);
+        });
+      });
+    `;
+    const findings = analyzeSource('test.spec.ts', code);
+    expect(findings.filter((f) => f.rule === 'swallowed-assertion-error')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'async-callback-in-sync-iterator')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
+  });
 });

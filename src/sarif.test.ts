@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs, runCli } from './cli';
+import { RULE_CATALOG } from './rules';
 import { renderSarif, validateSarifCompliance, type SarifLog } from './sarif';
 import type { AnalysisResult } from './types';
 
@@ -520,6 +521,72 @@ describe('CLI --format sarif and output options (-o, --output)', () => {
       expect(rules?.find((r) => r.id === 'uninvoked-matcher')?.defaultConfiguration.level).toBe('error');
       expect(rules?.find((r) => r.id === 'conditional-assertion')?.defaultConfiguration.level).toBe('warning');
       expect(validateSarifCompliance(parsed).valid).toBe(true);
+    });
+
+    it('serializes swallowed-assertion-error and async-callback-in-sync-iterator with v1.9.0 CLI SARIF output', () => {
+      const fixtureFile = path.join(tmpDir, 'async-defects.test.ts');
+      fs.writeFileSync(
+        fixtureFile,
+        `describe('async suite', () => {
+          it('swallows and floats', async () => {
+            try {
+              expect(await loadItem()).toBeDefined();
+            } catch (e) {
+              console.error(e);
+            }
+            items.forEach(async (item) => {
+              expect(await validate(item)).toBe(true);
+            });
+          });
+        });`,
+        'utf8',
+      );
+
+      const cliResult = runCli(['--files', fixtureFile, '--format', 'sarif'], {
+        writeStdout: false,
+      });
+      expect(cliResult.exitCode).toBe(1);
+
+      const parsed = JSON.parse(cliResult.outputText) as SarifLog;
+      expect(parsed.runs[0]?.tool.driver.version).toBe('1.9.0');
+      expect(validateSarifCompliance(parsed).valid).toBe(true);
+
+      const driverRules = parsed.runs[0]?.tool.driver.rules ?? [];
+      expect(driverRules.some((r) => r.id === 'swallowed-assertion-error')).toBe(true);
+      expect(driverRules.some((r) => r.id === 'async-callback-in-sync-iterator')).toBe(true);
+
+      expect.hasAssertions();
+      for (const rule of driverRules) {
+        expect(rule.shortDescription.text).not.toContain('Test quality rule:');
+        expect(rule.defaultConfiguration.level).toBe('error');
+      }
+    });
+
+    it('provides dedicated SARIF descriptions for every rule in RULE_CATALOG', () => {
+      const catalogResult: AnalysisResult = {
+        filesAnalyzed: RULE_CATALOG.length,
+        findings: RULE_CATALOG.map((descriptor, idx) => ({
+          rule: descriptor.id,
+          severity: descriptor.severity,
+          file: `tests/rule-${idx + 1}.test.ts`,
+          line: idx + 1,
+          column: 1,
+          message: `Synthetic finding for ${descriptor.id}.`,
+          hint: 'Fix the test defect.',
+        })),
+      };
+
+      const parsed = JSON.parse(renderSarif(catalogResult)) as SarifLog;
+      expect(parsed.runs[0]?.tool.driver.version).toBe('1.9.0');
+      expect(validateSarifCompliance(parsed).valid).toBe(true);
+
+      const driverRules = parsed.runs[0]?.tool.driver.rules ?? [];
+      expect(driverRules).toHaveLength(RULE_CATALOG.length);
+
+      expect.hasAssertions();
+      for (const rule of driverRules) {
+        expect(rule.shortDescription.text).not.toContain('Test quality rule:');
+      }
     });
   });
 });

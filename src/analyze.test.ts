@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { analyzeFiles, collectTestFiles, isFlowFile, isTestFile } from './analyze';
+import { getRuleById } from './rules';
 
 describe('isTestFile', () => {
   it.each(['a.test.ts', 'b.spec.ts', 'c.test.tsx', 'd.spec.js'])(
@@ -113,6 +114,40 @@ describe('analyzeFiles', () => {
     expect(result.findings).toHaveLength(2);
     expect(result.findings.some((f) => f.rule === 'uninvoked-matcher')).toBe(true);
     expect(result.findings.some((f) => f.rule === 'conditional-assertion')).toBe(true);
+  });
+
+  it('detects swallowed-assertion-error and async-callback-in-sync-iterator in multi-file fixture analysis', () => {
+    const a = write(
+      'swallowed.test.ts',
+      `it('swallows failure', async () => {
+         try {
+           const res = await fetchOrder();
+           expect(res.ok).toBe(true);
+         } catch (err) {
+           console.error(err);
+         }
+       });`,
+    );
+    const b = write(
+      'async-iter.test.ts',
+      `it('iterates asynchronously', async () => {
+         orders.forEach(async (order) => {
+           expect(await verifyOrder(order)).toBe(true);
+         });
+       });`,
+    );
+
+    const result = analyzeFiles([a, b]);
+    expect(result.filesAnalyzed).toBe(2);
+    expect(result.findings).toHaveLength(2);
+    expect(result.findings.some((f) => f.rule === 'swallowed-assertion-error')).toBe(true);
+    expect(result.findings.some((f) => f.rule === 'async-callback-in-sync-iterator')).toBe(true);
+
+    const singleRule = getRuleById('swallowed-assertion-error');
+    expect(singleRule).toBeDefined();
+    const filtered = analyzeFiles([a, b], { rules: singleRule ? [singleRule] : [] });
+    expect(filtered.findings).toHaveLength(1);
+    expect(filtered.findings[0]?.rule).toBe('swallowed-assertion-error');
   });
 
   it('applies specific rules when given', () => {
