@@ -7,12 +7,15 @@ export { parseArgs, resolveFailOn, runCli, shouldFail } from './cli';
 export type { Args, CliRunResult, FailOnSeverity } from './cli';
 export { renderSarif, validateSarifCompliance } from './sarif';
 export {
+  RULE_CATALOG,
   assertionInCatch,
+  asyncCallbackInSyncIterator,
   conditionalAssertion,
   duplicateTestTitle,
   expectWithoutMatcher,
   floatingTimerAssertion,
   focusedTest,
+  getRuleById,
   identicalExpression,
   missingAwait,
   mockWithoutAssertion,
@@ -21,12 +24,13 @@ export {
   referenceEqualityOnLiteral,
   rules,
   skippedTest,
+  swallowedAssertionError,
   tautology,
   uninvokedMatcher,
   unreturnedPromiseAssertion,
   vacuousAssertion,
 } from './rules';
-export type { Rule, RuleContext } from './rules';
+export type { Rule, RuleContext, RuleDescriptor } from './rules';
 export type { AnalysisResult, Finding, Severity } from './types';
 export type {
   SarifLog,

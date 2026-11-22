@@ -2318,22 +2318,36 @@ export const asyncCallbackInSyncIterator: Rule = (context) => {
   return findings;
 };
 
-export const rules: readonly Rule[] = [
-  noAssertion,
-  expectWithoutMatcher,
-  tautology,
-  identicalExpression,
-  skippedTest,
-  focusedTest,
-  missingAwait,
-  assertionInCatch,
-  redundantBooleanAssertion,
-  floatingTimerAssertion,
-  vacuousAssertion,
-  duplicateTestTitle,
-  mockWithoutAssertion,
-  uninvokedMatcher,
-  conditionalAssertion,
-  referenceEqualityOnLiteral,
-  unreturnedPromiseAssertion,
+export interface RuleDescriptor {
+  readonly id: string;
+  readonly severity: Severity;
+  readonly rule: Rule;
+}
+
+export const RULE_CATALOG: readonly RuleDescriptor[] = [
+  { id: 'no-assertion', severity: 'P1', rule: noAssertion },
+  { id: 'expect-without-matcher', severity: 'P1', rule: expectWithoutMatcher },
+  { id: 'tautology', severity: 'P1', rule: tautology },
+  { id: 'identical-expression', severity: 'P1', rule: identicalExpression },
+  { id: 'skipped-test', severity: 'P3', rule: skippedTest },
+  { id: 'focused-test', severity: 'P1', rule: focusedTest },
+  { id: 'missing-await', severity: 'P1', rule: missingAwait },
+  { id: 'assertion-in-catch', severity: 'P1', rule: assertionInCatch },
+  { id: 'redundant-boolean-assertion', severity: 'P2', rule: redundantBooleanAssertion },
+  { id: 'floating-timer-assertion', severity: 'P1', rule: floatingTimerAssertion },
+  { id: 'vacuous-assertion', severity: 'P1', rule: vacuousAssertion },
+  { id: 'duplicate-test-title', severity: 'P2', rule: duplicateTestTitle },
+  { id: 'mock-without-assertion', severity: 'P2', rule: mockWithoutAssertion },
+  { id: 'uninvoked-matcher', severity: 'P1', rule: uninvokedMatcher },
+  { id: 'conditional-assertion', severity: 'P2', rule: conditionalAssertion },
+  { id: 'reference-equality-on-literal', severity: 'P1', rule: referenceEqualityOnLiteral },
+  { id: 'unreturned-promise-assertion', severity: 'P1', rule: unreturnedPromiseAssertion },
+  { id: 'swallowed-assertion-error', severity: 'P1', rule: swallowedAssertionError },
+  { id: 'async-callback-in-sync-iterator', severity: 'P1', rule: asyncCallbackInSyncIterator },
 ];
+
+export function getRuleById(id: string): Rule | undefined {
+  return RULE_CATALOG.find((entry) => entry.id === id)?.rule;
+}
+
+export const rules: readonly Rule[] = RULE_CATALOG.map((entry) => entry.rule);
