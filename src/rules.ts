@@ -742,10 +742,19 @@ function hasAssertionPlan(testBody: ts.Node): boolean {
   return found;
 }
 
-function hasFailureGuard(tryBlock: ts.Block): boolean {
+function hasFailureGuard(root: ts.Node): boolean {
   let found = false;
-  walk(tryBlock, (node) => {
+
+  function visit(node: ts.Node): void {
     if (found) return;
+    if (
+      node !== root &&
+      (ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node))
+    ) {
+      return;
+    }
 
     if (ts.isThrowStatement(node)) {
       found = true;
@@ -773,7 +782,11 @@ function hasFailureGuard(tryBlock: ts.Block): boolean {
         }
       }
     }
-  });
+
+    node.forEachChild(visit);
+  }
+
+  visit(root);
   return found;
 }
 
@@ -2001,6 +2014,214 @@ export const unreturnedPromiseAssertion: Rule = (context) => {
             'P1',
             `Promise chain with assertions in synchronous test "${titleOf(node)}" is not returned. The test will finish before assertions run.`,
             'Make the test function async and await the promise, or return the promise from the test.',
+          ),
+        );
+      }
+    });
+  });
+
+  return findings;
+};
+
+function isAssertionPlanCall(node: ts.CallExpression): boolean {
+  if (!ts.isPropertyAccessExpression(node.expression)) return false;
+  const target = node.expression.expression;
+  const method = node.expression.name.text;
+  return (
+    ts.isIdentifier(target) &&
+    target.text === 'expect' &&
+    (method === 'assertions' || method === 'hasAssertions')
+  );
+}
+
+function hasDirectThrow(root: ts.Node): boolean {
+  let found = false;
+
+  function visit(current: ts.Node): void {
+    if (found) return;
+    if (ts.isThrowStatement(current)) {
+      found = true;
+      return;
+    }
+    if (
+      current !== root &&
+      (ts.isFunctionDeclaration(current) ||
+        ts.isFunctionExpression(current) ||
+        ts.isArrowFunction(current))
+    ) {
+      return;
+    }
+    current.forEachChild(visit);
+  }
+
+  visit(root);
+  return found;
+}
+
+function containsTryScopedAssertion(tryBlock: ts.Block): boolean {
+  let found = false;
+
+  function visit(current: ts.Node): void {
+    if (found) return;
+    if (ts.isFunctionDeclaration(current) || ts.isClassDeclaration(current)) {
+      return;
+    }
+    if (current !== tryBlock && ts.isTryStatement(current) && current.catchClause) {
+      if (!hasDirectThrow(current.catchClause.block)) {
+        visit(current.catchClause.block);
+        if (current.finallyBlock) visit(current.finallyBlock);
+        return;
+      }
+    }
+    if (
+      ts.isCallExpression(current) &&
+      isAssertionCallNode(current) &&
+      !isAssertionPlanCall(current)
+    ) {
+      found = true;
+      return;
+    }
+    current.forEachChild(visit);
+  }
+
+  visit(tryBlock);
+  return found;
+}
+
+function isPromiseRejectCall(expr: ts.Expression): boolean {
+  let target = expr;
+  while (ts.isParenthesizedExpression(target)) {
+    target = target.expression;
+  }
+  return (
+    ts.isCallExpression(target) &&
+    ts.isPropertyAccessExpression(target.expression) &&
+    ts.isIdentifier(target.expression.expression) &&
+    target.expression.expression.text === 'Promise' &&
+    target.expression.name.text === 'reject'
+  );
+}
+
+function returnsPromiseRejection(root: ts.Node): boolean {
+  if (ts.isExpression(root) && isPromiseRejectCall(root)) {
+    return true;
+  }
+  let found = false;
+  walk(root, (current) => {
+    if (found) return;
+    if (ts.isReturnStatement(current) && current.expression && isPromiseRejectCall(current.expression)) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+function callsDoneWithError(root: ts.Node, doneParamName: string | null): boolean {
+  if (!doneParamName) return false;
+  let found = false;
+  walk(root, (current) => {
+    if (found || !ts.isCallExpression(current)) return;
+    const expr = current.expression;
+    if (ts.isIdentifier(expr) && expr.text === doneParamName && current.arguments.length > 0) {
+      found = true;
+      return;
+    }
+    if (
+      ts.isPropertyAccessExpression(expr) &&
+      ts.isIdentifier(expr.expression) &&
+      expr.expression.text === doneParamName &&
+      expr.name.text === 'fail'
+    ) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+function catchHandlesFailure(root: ts.Node, doneParamName: string | null): boolean {
+  return (
+    hasFailureGuard(root) ||
+    containsAssertion(root) ||
+    callsDoneWithError(root, doneParamName) ||
+    returnsPromiseRejection(root)
+  );
+}
+
+function isThenChainWithAssertion(expr: ts.Expression): boolean {
+  return (
+    ts.isCallExpression(expr) &&
+    ts.isPropertyAccessExpression(expr.expression) &&
+    expr.expression.name.text === 'then' &&
+    containsAssertion(expr)
+  );
+}
+
+/**
+ * Flags `try/catch` blocks and chained `.catch()` handlers that silently swallow
+ * `AssertionError`s thrown by assertions inside the `try` block or promise chain.
+ *
+ * When `expect(...)` fails inside a `try` block whose `catch` neither rethrows,
+ * invokes a failure guard (`fail()`, `expect.unreachable()`, `assert.fail()`,
+ * `done(err)`), nor asserts on the error, the test passes green despite a broken
+ * expectation.
+ */
+export const swallowedAssertionError: Rule = (context) => {
+  const findings: Finding[] = [];
+  const playwright = usesPlaywright(context.source);
+
+  walk(context.source, (node) => {
+    if (!isTestCall(node)) return;
+    const testFn = testCallbackOf(node);
+    if (!testFn) return;
+
+    const firstParam = testFn.parameters[0];
+    const doneParamName =
+      isDoneStyleCallback(testFn) && firstParam && ts.isIdentifier(firstParam.name)
+        ? firstParam.name.text
+        : null;
+
+    walk(testFn.body, (inner) => {
+      if (ts.isTryStatement(inner) && inner.catchClause) {
+        if (!containsTryScopedAssertion(inner.tryBlock)) return;
+        if (catchHandlesFailure(inner.catchClause.block, doneParamName)) return;
+
+        findings.push(
+          finding(
+            context,
+            inner.catchClause,
+            'swallowed-assertion-error',
+            'P1',
+            'Catch block silently swallows AssertionError thrown by assertions in the try block.',
+            'Move assertions outside the try/catch block, rethrow the error in catch, or use await expect(promise).rejects.toThrow().',
+          ),
+        );
+        return;
+      }
+
+      if (
+        ts.isCallExpression(inner) &&
+        ts.isPropertyAccessExpression(inner.expression) &&
+        inner.expression.name.text === 'catch'
+      ) {
+        const receiver = inner.expression.expression;
+        const isSwallowedAsyncAssertion =
+          findAsyncExpect(receiver, playwright) !== null || isThenChainWithAssertion(receiver);
+        if (!isSwallowedAsyncAssertion) return;
+
+        const handler = inner.arguments[0];
+        if (!handler || (!ts.isArrowFunction(handler) && !ts.isFunctionExpression(handler))) {
+          return;
+        }
+        if (catchHandlesFailure(handler.body, doneParamName)) return;
+
+        findings.push(
+          finding(
+            context,
+            inner,
+            'swallowed-assertion-error',
+            'P1',
+            'Chained .catch() silently swallows rejections from an async assertion.',
+            'Remove .catch() from the assertion chain, or rethrow the error so assertion failures still fail the test.',
           ),
         );
       }
