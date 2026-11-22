@@ -150,6 +150,41 @@ describe('analyzeFiles', () => {
     expect(filtered.findings[0]?.rule).toBe('swallowed-assertion-error');
   });
 
+  it('detects non-deterministic-test-input and shared-mutable-test-state in multi-file fixture analysis', () => {
+    const a = write(
+      'flaky-input.test.ts',
+      `it('uses unmocked Date.now', () => {
+         expect(result.ts).toBe(Date.now());
+       });`,
+    );
+    const b = write(
+      'shared-state.test.ts',
+      `describe('shared suite', () => {
+         let total = 0;
+         it('first', () => {
+           total += 1;
+           expect(total).toBe(1);
+         });
+         it('second', () => {
+           total += 2;
+           expect(total).toBe(3);
+         });
+       });`,
+    );
+
+    const result = analyzeFiles([a, b]);
+    expect(result.filesAnalyzed).toBe(2);
+    expect(result.findings).toHaveLength(2);
+    expect(result.findings.some((f) => f.rule === 'non-deterministic-test-input')).toBe(true);
+    expect(result.findings.some((f) => f.rule === 'shared-mutable-test-state')).toBe(true);
+
+    const stateRule = getRuleById('shared-mutable-test-state');
+    expect(stateRule).toBeDefined();
+    const filtered = analyzeFiles([a, b], { rules: stateRule ? [stateRule] : [] });
+    expect(filtered.findings).toHaveLength(1);
+    expect(filtered.findings[0]?.rule).toBe('shared-mutable-test-state');
+  });
+
   it('applies specific rules when given', () => {
     const a = write('a.test.ts', `it.skip('omitida', () => { expect(1).toBe(2); });`);
     expect(analyzeFiles([a], { rules: [] }).findings).toEqual([]);

@@ -13,9 +13,11 @@ import {
   missingAwait,
   mockWithoutAssertion,
   noAssertion,
+  nonDeterministicTestInput,
   redundantBooleanAssertion,
   referenceEqualityOnLiteral,
   rules,
+  sharedMutableTestState,
   skippedTest,
   swallowedAssertionError,
   tautology,
@@ -2730,19 +2732,451 @@ describe('asyncCallbackInSyncIterator', () => {
   });
 });
 
+describe('nonDeterministicTestInput', () => {
+  describe('positive cases', () => {
+    it('flags unmocked Math.random() in expect actual or matcher argument', () => {
+      const result = findings(
+        `it('generates score', () => {
+           expect(Math.random()).toBeLessThan(1);
+           expect(score).toBeGreaterThan(Math.random());
+         });`,
+        [nonDeterministicTestInput],
+      );
+
+      expect(result).toHaveLength(2);
+      expect(result[0]?.rule).toBe('non-deterministic-test-input');
+      expect(result[0]?.severity).toBe('P2');
+      expect(result[0]?.message).toContain('Math.random()');
+      expect(result[0]?.hint).toContain('spyOn(Math, "random")');
+    });
+
+    it('flags unmocked Date.now() and new Date() without arguments in expect and assert.*', () => {
+      const result = findings(
+        `test('checks timestamps', () => {
+           expect(item.createdAt).toBe(Date.now());
+           expect(new Date().getFullYear()).toBe(2026);
+           assert.isAbove(Date.now(), start);
+           assert.equal(record.year, new Date().getFullYear());
+         });`,
+        [nonDeterministicTestInput],
+      );
+
+      expect(result).toHaveLength(4);
+      expect(result[0]?.message).toContain('Date.now()');
+      expect(result[1]?.message).toContain('new Date()');
+      expect(result[2]?.message).toContain('Date.now()');
+      expect(result[3]?.message).toContain('new Date()');
+      expect(result[0]?.hint).toContain('useFakeTimers()');
+    });
+
+    it('flags globalThis variants, expect.poll, async resolves, and combined clock+random', () => {
+      const result = findings(
+        `it('combines non-deterministic sources', async () => {
+           expect(globalThis.Date.now() + globalThis.Math.random()).toBeGreaterThan(0);
+           await expect.poll(() => new globalThis.Date().getTime()).toBeGreaterThan(0);
+           await expect(fetchToken(Date.now())).resolves.toBeDefined();
+         });`,
+        [nonDeterministicTestInput],
+      );
+
+      expect(result).toHaveLength(3);
+      expect(result[0]?.message).toContain('Date.now()');
+      expect(result[0]?.message).toContain('Math.random()');
+      expect(result[0]?.hint).toContain('useFakeTimers()');
+      expect(result[0]?.hint).toContain('spyOn(Math, "random")');
+      expect(result[1]?.message).toContain('new Date()');
+      expect(result[2]?.message).toContain('Date.now()');
+    });
+
+    it('does not leak mocks across sibling tests or suppress mismatched mock kinds', () => {
+      const result = findings(
+        `describe('isolated tests', () => {
+           afterEach(() => {
+             jest.useRealTimers();
+           });
+
+           it('mocks clock locally', () => {
+             jest.useFakeTimers();
+             expect(Date.now()).toBe(0);
+           });
+
+           it('forgets to mock clock and mixes random', () => {
+             jest.spyOn(Date, 'now').mockReturnValue(100);
+             expect(new Date().getTime()).toBe(100);
+             expect(Math.random()).toBeGreaterThan(0);
+           });
+
+           it('is completely unmocked', () => {
+             expect(Date.now()).toBeGreaterThan(0);
+           });
+         });`,
+        [nonDeterministicTestInput],
+      );
+
+      expect(result).toHaveLength(3);
+      expect(result[0]?.message).toContain('new Date()');
+      expect(result[1]?.message).toContain('Math.random()');
+      expect(result[2]?.message).toContain('Date.now()');
+    });
+  });
+
+  describe('safe patterns (no false positives)', () => {
+    it('accepts clock assertions when fake timers or setSystemTime are configured in test or suite', () => {
+      expect(
+        findings(
+          `describe('with jest fake timers', () => {
+             beforeEach(() => {
+               jest.useFakeTimers();
+               jest.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+             });
+
+             it('checks Date.now and new Date', () => {
+               expect(Date.now()).toBe(1767225600000);
+               expect(new Date().getUTCFullYear()).toBe(2026);
+             });
+           });
+
+           describe('with vitest and bun setSystemTime', () => {
+             beforeAll(() => {
+               vi.useFakeTimers();
+             });
+
+             it('checks nested suite', () => {
+               expect(Date.now()).toBeGreaterThan(0);
+             });
+           });
+
+           it('uses inline setSystemTime and global Date spy', () => {
+             setSystemTime(1700000000000);
+             expect(new Date().getTime()).toBe(1700000000000);
+           });
+
+           it('spies on Date.now or globalThis.Date directly', () => {
+             jest.spyOn(Date, 'now').mockReturnValue(42);
+             expect(Date.now()).toBe(42);
+           });`,
+          [nonDeterministicTestInput],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts Math.random() when spied or stubbed in test or enclosing suite', () => {
+      expect(
+        findings(
+          `describe('with random spy', () => {
+             beforeEach(() => {
+               vi.spyOn(Math, 'random').mockReturnValue(0.25);
+             });
+
+             it('uses mocked random', () => {
+               expect(Math.random()).toBe(0.25);
+             });
+           });
+
+           it('uses jest.spyOn(Math, random) inline', () => {
+             jest.spyOn(Math, 'random').mockReturnValue(0.5);
+             expect(Math.random()).toBe(0.5);
+           });
+
+           it('uses sinon.stub(Math, random)', () => {
+             sinon.stub(Math, 'random').returns(0.75);
+             assert.equal(Math.random(), 0.75);
+           });`,
+          [nonDeterministicTestInput],
+        ),
+      ).toEqual([]);
+    });
+
+    it('ignores deterministic Date constructors, non-assertion calls, and custom helpers', () => {
+      expect(
+        findings(
+          `it('uses deterministic inputs', () => {
+             expect.assertions(3);
+             const start = Date.now();
+             const fixed = new Date('2026-05-01T00:00:00Z');
+             expect(fixed.getUTCFullYear()).toBe(2026);
+             expect(new Date(1700000000000).getTime()).toBe(1700000000000);
+             expect(seededRng.random()).toBeLessThan(1);
+             expect(clock.now()).toBeGreaterThan(0);
+             expect(Math.random).toBeDefined();
+             assert(start > 0);
+           });`,
+          [nonDeterministicTestInput],
+        ),
+      ).toEqual([]);
+    });
+  });
+});
+
+describe('sharedMutableTestState', () => {
+  describe('positive cases', () => {
+    it('flags module-scoped and describe-scoped let variables mutated across multiple tests without hooks', () => {
+      const result = findings(
+        `let globalCounter = 0;
+
+         it('increments global once', () => {
+           globalCounter += 1;
+           expect(globalCounter).toBe(1);
+         });
+
+         it('increments global twice', () => {
+           globalCounter++;
+           expect(globalCounter).toBe(2);
+         });
+
+         describe('suite counter', () => {
+           let localCounter = 0;
+
+           test('sets value', () => {
+             localCounter = 10;
+             expect(localCounter).toBe(10);
+           });
+
+           test('mutates via destructuring', () => {
+             [localCounter] = [20];
+             expect(localCounter).toBe(20);
+           });
+         });`,
+        [sharedMutableTestState],
+      );
+
+      expect(result).toHaveLength(2);
+      expect(result[0]?.rule).toBe('shared-mutable-test-state');
+      expect(result[0]?.severity).toBe('P2');
+      expect(result[0]?.message).toContain('let globalCounter');
+      expect(result[0]?.hint).toContain('beforeEach()/afterEach()');
+      expect(result[1]?.message).toContain('let localCounter');
+    });
+
+    it('flags collection and object mutations across tests when only beforeAll or unrelated beforeEach is present', () => {
+      const result = findings(
+        `describe('shared collections and objects', () => {
+           let items: string[] = [];
+           let state = { count: 0 };
+
+           beforeAll(() => {
+             items = [];
+           });
+
+           beforeEach(() => {
+             unrelatedSetup();
+           });
+
+           it('pushes first item', () => {
+             items.push('a');
+             state.count += 1;
+             expect(items).toHaveLength(1);
+           });
+
+           it('mutates second time', () => {
+             items.splice(0, 0, 'b');
+             delete (state as Record<string, unknown>).count;
+             expect(items).toContain('b');
+           });
+         });`,
+        [sharedMutableTestState],
+      );
+
+      expect(result).toHaveLength(2);
+      expect(result[0]?.message).toContain('let items');
+      expect(result[1]?.message).toContain('let state');
+    });
+
+    it('flags shared let across sibling suites when reset hooks do not cover all mutating tests', () => {
+      const result = findings(
+        `let sharedState: { count: number } | null = { count: 0 };
+         let partiallyReset = 0;
+
+         describe('first suite', () => {
+           beforeEach(() => {
+             if (sharedState) sharedState.count = 0;
+             partiallyReset = 0;
+           });
+
+           it('reassigns sharedState and updates partiallyReset', () => {
+             sharedState = null;
+             partiallyReset += 1;
+             expect(partiallyReset).toBe(1);
+           });
+         });
+
+         describe('second suite', () => {
+           it('reassigns without hook protection', () => {
+             sharedState = { count: 2 };
+             partiallyReset += 2;
+             expect(partiallyReset).toBe(2);
+           });
+         });`,
+        [sharedMutableTestState],
+      );
+
+      expect(result).toHaveLength(2);
+      expect(result[0]?.message).toContain('let sharedState');
+      expect(result[1]?.message).toContain('let partiallyReset');
+    });
+  });
+
+  describe('safe patterns (no false positives)', () => {
+    it('accepts shared let reset in beforeEach, afterEach, Playwright hooks, or helper functions', () => {
+      expect(
+        findings(
+          `let moduleCount = 0;
+           function resetModuleCount() {
+             moduleCount = 0;
+           }
+
+           beforeEach(resetModuleCount);
+
+           it('first', () => {
+             moduleCount++;
+             expect(moduleCount).toBe(1);
+           });
+
+           it('second', () => {
+             moduleCount += 2;
+             expect(moduleCount).toBe(2);
+           });
+
+           describe('afterEach and collection resets', () => {
+             let items: string[] = [];
+             let cache = new Map<string, number>();
+             let state = { active: false };
+
+             afterEach(() => {
+               items.length = 0;
+               cache.clear();
+               state.active = false;
+             });
+
+             test.beforeEach(() => {
+               // Playwright hook style alongside afterEach
+             });
+
+             it('mutates all three', () => {
+               items.push('x');
+               cache.set('x', 1);
+               state.active = true;
+               expect(state.active).toBe(true);
+             });
+
+             it('mutates all three again', () => {
+               items.push('y');
+               cache.set('y', 2);
+               Object.assign(state, { active: true });
+               expect(items).toContain('y');
+             });
+           });`,
+          [sharedMutableTestState],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts module let mutated only inside one guarded describe, single-test mutation, or read-only usage', () => {
+      expect(
+        findings(
+          `let client: ApiClient;
+           let singleWrite = 0;
+           let scopedToOneSuite = 0;
+
+           beforeAll(() => {
+             client = createClient();
+           });
+
+           it('reads client and writes singleWrite once', async () => {
+             singleWrite += 1;
+             await client.delete('/users/1');
+             expect(singleWrite).toBe(1);
+           });
+
+           it('reads client and deletes second user via API', async () => {
+             await client.delete('/users/2');
+             expect(singleWrite).toBe(1);
+           });
+
+           describe('guarded child suite', () => {
+             beforeEach(() => {
+               scopedToOneSuite = 0;
+             });
+
+             it('a', () => {
+               scopedToOneSuite++;
+               expect(scopedToOneSuite).toBe(1);
+             });
+
+             it('b', () => {
+               scopedToOneSuite++;
+               expect(scopedToOneSuite).toBe(1);
+             });
+           });`,
+          [sharedMutableTestState],
+        ),
+      ).toEqual([]);
+    });
+
+    it('ignores test-local let, const, for-loop indices, and shadowed identifiers', () => {
+      expect(
+        findings(
+          `let counter = 0;
+           const constantItems = [1, 2];
+
+           describe('shadowed scope', () => {
+             let counter = 0;
+             afterEach(() => {
+               counter = 0;
+             });
+
+             it('mutates shadowed describe counter', () => {
+               counter++;
+               expect(counter).toBe(1);
+             });
+
+             it('mutates shadowed describe counter again', () => {
+               counter += 2;
+               expect(counter).toBe(2);
+             });
+           });
+
+           it('shadows with local let and parameter', () => {
+             let counter = 0;
+             counter++;
+             const helper = (counter: number) => {
+               return counter + 1;
+             };
+             for (let i = 0; i < constantItems.length; i++) {
+               expect(helper(i)).toBeGreaterThan(0);
+             }
+             expect(counter).toBe(1);
+           });
+
+           it('shadows with catch binding', () => {
+             try {
+               throw new Error('boom');
+             } catch (counter) {
+               expect(counter).toBeInstanceOf(Error);
+             }
+           });`,
+          [sharedMutableTestState],
+        ),
+      ).toEqual([]);
+    });
+  });
+});
+
 describe('RULE_CATALOG & getRuleById', () => {
-  it('registers all 19 AST rules with unique IDs aligned with rules array', () => {
-    expect(RULE_CATALOG).toHaveLength(19);
-    expect(rules).toHaveLength(19);
+  it('registers all 21 AST rules with unique IDs aligned with rules array', () => {
+    expect(RULE_CATALOG).toHaveLength(21);
+    expect(rules).toHaveLength(21);
 
     const ids = RULE_CATALOG.map((entry) => entry.id);
-    expect(new Set(ids).size).toBe(19);
+    expect(new Set(ids).size).toBe(21);
     expect(RULE_CATALOG.map((entry) => entry.rule)).toEqual(rules);
   });
 
   it('resolves rules by kebab-case ID and returns undefined for unknown IDs', () => {
     expect(getRuleById('swallowed-assertion-error')).toBe(swallowedAssertionError);
     expect(getRuleById('async-callback-in-sync-iterator')).toBe(asyncCallbackInSyncIterator);
+    expect(getRuleById('non-deterministic-test-input')).toBe(nonDeterministicTestInput);
+    expect(getRuleById('shared-mutable-test-state')).toBe(sharedMutableTestState);
     expect(getRuleById('no-assertion')).toBe(noAssertion);
     expect(getRuleById('non-existent-rule')).toBeUndefined();
   });

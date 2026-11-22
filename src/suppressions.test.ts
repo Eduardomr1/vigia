@@ -184,4 +184,28 @@ describe('applySuppressions', () => {
     expect(findings.filter((f) => f.rule === 'async-callback-in-sync-iterator')).toHaveLength(0);
     expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
   });
+
+  it('suppresses non-deterministic-test-input and shared-mutable-test-state with valid justification', () => {
+    const code = `
+      describe('suppressed flaky rules', () => {
+        // vigia-ignore-next-line shared-mutable-test-state -- intentional sequential step counter
+        let step = 0;
+
+        it('step one', () => {
+          step += 1;
+          // vigia-ignore-next-line non-deterministic-test-input -- verifying clock sanity range
+          expect(Date.now()).toBeGreaterThan(0);
+        });
+
+        it('step two', () => {
+          step += 1;
+          expect(step).toBeGreaterThan(0);
+        });
+      });
+    `;
+    const findings = analyzeSource('test.spec.ts', code);
+    expect(findings.filter((f) => f.rule === 'non-deterministic-test-input')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'shared-mutable-test-state')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
+  });
 });

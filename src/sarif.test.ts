@@ -523,7 +523,7 @@ describe('CLI --format sarif and output options (-o, --output)', () => {
       expect(validateSarifCompliance(parsed).valid).toBe(true);
     });
 
-    it('serializes swallowed-assertion-error and async-callback-in-sync-iterator with v1.9.0 CLI SARIF output', () => {
+    it('serializes swallowed-assertion-error and async-callback-in-sync-iterator with v1.10.0 CLI SARIF output', () => {
       const fixtureFile = path.join(tmpDir, 'async-defects.test.ts');
       fs.writeFileSync(
         fixtureFile,
@@ -548,7 +548,7 @@ describe('CLI --format sarif and output options (-o, --output)', () => {
       expect(cliResult.exitCode).toBe(1);
 
       const parsed = JSON.parse(cliResult.outputText) as SarifLog;
-      expect(parsed.runs[0]?.tool.driver.version).toBe('1.9.0');
+      expect(parsed.runs[0]?.tool.driver.version).toBe('1.10.0');
       expect(validateSarifCompliance(parsed).valid).toBe(true);
 
       const driverRules = parsed.runs[0]?.tool.driver.rules ?? [];
@@ -559,6 +559,45 @@ describe('CLI --format sarif and output options (-o, --output)', () => {
       for (const rule of driverRules) {
         expect(rule.shortDescription.text).not.toContain('Test quality rule:');
         expect(rule.defaultConfiguration.level).toBe('error');
+      }
+    });
+
+    it('serializes non-deterministic-test-input and shared-mutable-test-state with v1.10.0 CLI SARIF output', () => {
+      const fixtureFile = path.join(tmpDir, 'flaky-defects.test.ts');
+      fs.writeFileSync(
+        fixtureFile,
+        `describe('flaky suite', () => {
+          let counter = 0;
+          it('uses Date.now unmocked', () => {
+            counter += 1;
+            expect(counter).toBeGreaterThan(0);
+            expect(Date.now()).toBeGreaterThan(0);
+          });
+          it('mutates counter again', () => {
+            counter += 1;
+            expect(Math.random()).toBeLessThan(1);
+          });
+        });`,
+        'utf8',
+      );
+
+      const cliResult = runCli(['--files', fixtureFile, '--format', 'sarif', '--fail-on', 'p2'], {
+        writeStdout: false,
+      });
+      expect(cliResult.exitCode).toBe(1);
+
+      const parsed = JSON.parse(cliResult.outputText) as SarifLog;
+      expect(parsed.runs[0]?.tool.driver.version).toBe('1.10.0');
+      expect(validateSarifCompliance(parsed).valid).toBe(true);
+
+      const driverRules = parsed.runs[0]?.tool.driver.rules ?? [];
+      expect(driverRules.some((r) => r.id === 'non-deterministic-test-input')).toBe(true);
+      expect(driverRules.some((r) => r.id === 'shared-mutable-test-state')).toBe(true);
+
+      expect.hasAssertions();
+      for (const rule of driverRules) {
+        expect(rule.shortDescription.text).not.toContain('Test quality rule:');
+        expect(rule.defaultConfiguration.level).toBe('warning');
       }
     });
 
@@ -577,7 +616,7 @@ describe('CLI --format sarif and output options (-o, --output)', () => {
       };
 
       const parsed = JSON.parse(renderSarif(catalogResult)) as SarifLog;
-      expect(parsed.runs[0]?.tool.driver.version).toBe('1.9.0');
+      expect(parsed.runs[0]?.tool.driver.version).toBe('1.10.0');
       expect(validateSarifCompliance(parsed).valid).toBe(true);
 
       const driverRules = parsed.runs[0]?.tool.driver.rules ?? [];
