@@ -2231,6 +2231,93 @@ export const swallowedAssertionError: Rule = (context) => {
   return findings;
 };
 
+const ALWAYS_SYNC_ITERATORS = new Set([
+  'forEach',
+  'filter',
+  'some',
+  'every',
+  'find',
+  'findIndex',
+  'findLast',
+  'findLastIndex',
+]);
+
+const PROMISE_ARRAY_ITERATORS = new Set(['map', 'flatMap']);
+
+function isAsyncCallback(node: ts.Expression): node is ts.ArrowFunction | ts.FunctionExpression {
+  if (!ts.isArrowFunction(node) && !ts.isFunctionExpression(node)) return false;
+  return Boolean(node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+}
+
+function isDiscardedOrDirectlyAwaited(call: ts.CallExpression): boolean {
+  let curr: ts.Node = call;
+  while (curr.parent && ts.isParenthesizedExpression(curr.parent)) {
+    curr = curr.parent;
+  }
+  const parent = curr.parent;
+  if (!parent) return false;
+  return (
+    ts.isExpressionStatement(parent) ||
+    ts.isAwaitExpression(parent) ||
+    ts.isVoidExpression(parent)
+  );
+}
+
+/**
+ * Flags `async` callbacks containing assertions passed to synchronous array/collection
+ * iterator methods (`.forEach()`, `.filter()`, `.some()`, `.every()`, `.find()`,
+ * `.findIndex()`, `.findLast()`, `.findLastIndex()`), as well as `.map()`/`.flatMap()`
+ * calls whose resulting array of promises is discarded or directly awaited without
+ * `Promise.all()`.
+ *
+ * Synchronous iterators never await returned promises, so the test completes green
+ * before the assertions inside the async callback settle.
+ */
+export const asyncCallbackInSyncIterator: Rule = (context) => {
+  const findings: Finding[] = [];
+
+  walk(context.source, (node) => {
+    if (!isTestCall(node)) return;
+    const body = bodyOf(node);
+    if (!body) return;
+
+    walk(body, (inner) => {
+      if (!ts.isCallExpression(inner)) return;
+      if (!ts.isPropertyAccessExpression(inner.expression)) return;
+
+      const method = inner.expression.name.text;
+      const isAlwaysSync = ALWAYS_SYNC_ITERATORS.has(method);
+      const isPromiseArray = PROMISE_ARRAY_ITERATORS.has(method);
+      if (!isAlwaysSync && !isPromiseArray) return;
+
+      const callback = inner.arguments[0];
+      if (!callback || !isAsyncCallback(callback)) return;
+      if (!containsAssertion(callback.body)) return;
+
+      if (isPromiseArray && !isDiscardedOrDirectlyAwaited(inner)) {
+        return;
+      }
+
+      const message = isAlwaysSync
+        ? `Async callback with assertions inside .${method}() is not awaited: the test finishes before assertions execute.`
+        : `Async callback with assertions inside .${method}() produces unawaited promises that are not collected with Promise.all().`;
+
+      findings.push(
+        finding(
+          context,
+          inner,
+          'async-callback-in-sync-iterator',
+          'P1',
+          message,
+          'Use a for...of loop with await, or await Promise.all(items.map(async (...) => { ... })) so every async assertion completes before the test ends.',
+        ),
+      );
+    });
+  });
+
+  return findings;
+};
+
 export const rules: readonly Rule[] = [
   noAssertion,
   expectWithoutMatcher,
