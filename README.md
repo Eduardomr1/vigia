@@ -41,7 +41,7 @@ Real output from `node dist/cli.js ejemplo` against the fixture in this repo —
 
 ## What it detects
 
-Seventeen AST-powered checks, all built on the same idea: a test that can't fail is worse than no test, because it occupies the place of one that would.
+Nineteen AST-powered checks (plus cross-file orphan negative assertion analysis), all built on the same idea: a test that can't fail is worse than no test, because it occupies the place of one that would.
 
 | Rule | Severity | Example |
 |---|---|---|
@@ -50,6 +50,8 @@ Seventeen AST-powered checks, all built on the same idea: a test that can't fail
 | **Uninvoked matcher** | P1 | `expect(user).toBeDefined;` without invoking `()` — passes silently as a property access |
 | **Reference equality on literal** | P1 | `expect(res).toBe({})` or `expect(items).toBe([])` checking memory identity instead of deep equality |
 | **Unreturned promise assertion** | P1 | `fetch().then(r => { expect(r)... })` unreturned in synchronous test — completes before promise runs |
+| **Swallowed assertion error** | P1 | `try { expect(res).toBe(200); } catch (e) { console.error(e); }` or `expect(p).resolves.toBe(1).catch(() => {})` — silently swallows `AssertionError` and passes green |
+| **Async callback in sync iterator** | P1 | `items.forEach(async (x) => { expect(await check(x)).toBe(true); })` or uncollected `items.map(async ...)` — synchronous iterators never await promises |
 | **Tautology** | P1 | `expect(true).toBe(true)`, comparing a literal to itself |
 | **Identical expression** | P1 | `expect(user.id).toBe(user.id)`, comparing an expression to itself |
 | **Floating timer assertion** | P1 | `setTimeout(() => { expect(...); })` without awaiting or fake timer advance |
@@ -64,7 +66,7 @@ Seventeen AST-powered checks, all built on the same idea: a test that can't fail
 | **Skipped test** | P3 | `it.skip` / `xit` left behind past its reason for existing |
 | **Orphan negative assertion** | P1 / P2 | `queryByTestId('x')` expected to be null/absent, but `"x"` never appears anywhere in the source — the assertion can't fail because the thing it denies doesn't exist |
 
-The first sixteen run on any Jest or Vitest test file, with native support for Cypress (`.should()`, `.and()`), Chai (`assert.*`) and Playwright's async locator matchers (`toBeVisible`, `toHaveText`, etc.). The orphan negative check needs `--src` pointed at your source root, and also reads Maestro YAML flows for the same defect in E2E specs.
+The first nineteen run on any Jest or Vitest test file, with native support for Cypress (`.should()`, `.and()`), Chai (`assert.*`) and Playwright's async locator matchers (`toBeVisible`, `toHaveText`, etc.). Every AST rule is registered in `RULE_CATALOG` and can be resolved programmatically via `getRuleById(id)`. The orphan negative check needs `--src` pointed at your source root, and also reads Maestro YAML flows for the same defect in E2E specs.
 
 ### Inline Suppressions
 
@@ -77,10 +79,11 @@ it('renders card', () => { ... });
 
 Vigía requires a non-empty justification (`-- <reason>`). Orphan or unjustified suppressions are flagged as `unused-suppression` (P3) or `unjustified-suppression` (P2) to keep the test suite disciplined.
 
-### Executive PR Reports & SARIF Code Scanning
+### Executive PR Reports, JSON & SARIF Code Scanning
 
 - **Executive Markdown Table**: Emits GitHub PR comments with an executive summary table and file-by-file triage actions (`--format markdown`).
-- **OASIS SARIF v2.1.0**: Native integration with GitHub Code Scanning alerts (`--format sarif -o results.sarif`).
+- **Structured JSON**: Machine-readable findings and severity totals for custom pipelines (`--format json`).
+- **OASIS SARIF v2.1.0 (v1.9.0)**: Native integration with GitHub Code Scanning alerts covering every rule in `RULE_CATALOG` (`--format sarif -o results.sarif`).
 
 ---
 
@@ -92,7 +95,7 @@ Vigía requires a non-empty justification (`-- <reason>`). Orphan or unjustified
 flowchart LR
     subgraph Trigger["1. Input & Context"]
         PR["Pull Request / Git Diff<br/>(changed-only: true)"]
-        CLI["CLI Command<br/>vigia [path] --source [dir]"]
+        CLI["CLI Command<br/>vigia [path] --src [dir]"]
         Files["Test Files<br/>*.spec.ts, *.test.js, *.yaml"]
     end
 
@@ -102,46 +105,46 @@ flowchart LR
         OrphanCollector["Identifier Collector<br/>collectKnownIds(sourceRoot)"]
     end
 
-    subgraph Rule_Engine["3. Semantic Rule Matcher (rules.ts)"]
+    subgraph Rule_Engine["3. Semantic Rule Engine (rules.ts · 19 AST Rules)"]
         direction TB
-        Matcher["analyzeSource() - Rule Matcher"]
+        Catalog["RULE_CATALOG & getRuleById()<br/>analyzeSource() Runner"]
         
-        R1["no-assertion (P1)<br/>Test body without assertion"]
-        R2["expect-without-matcher (P1)<br/>Orphan expect(x) call"]
-        R3["tautology (P1)<br/>Literal tautology: true === true"]
-        R4["identical-expression (P1)<br/>Identical expression comparison"]
-        R5["missing-await (P1)<br/>Missing await on async assertion"]
-        R6["assertion-in-catch (P1)<br/>Assertion in catch without try guard"]
-        R7["focused-test (P1)<br/>Committed .only / fit()"]
-        R8["skipped-test (P3)<br/>Abandoned .skip / xit()"]
-        R9["orphan-negative-assertion (P1/P2)<br/>queryByTestId('id') absent in codebase"]
+        G1["Assertion Integrity (P1/P2)<br/>no-assertion · expect-without-matcher<br/>uninvoked-matcher · tautology<br/>identical-expression · vacuous-assertion<br/>reference-equality-on-literal · redundant-boolean"]
+        G2["Async & Timer Safety (P1)<br/>missing-await · floating-timer-assertion<br/>unreturned-promise-assertion<br/>async-callback-in-sync-iterator"]
+        G3["Error & Control-Flow Guards (P1/P2)<br/>assertion-in-catch · swallowed-assertion-error<br/>conditional-assertion"]
+        G4["Suite & Mock Hygiene (P1/P2/P3)<br/>focused-test · skipped-test<br/>duplicate-test-title · mock-without-assertion"]
+        G5["Cross-File Check (orphan.ts · P1/P2)<br/>orphan-negative-assertion"]
         
-        Matcher --- R1 & R2 & R3
-        Matcher --- R4 & R5 & R6
-        Matcher --- R7 & R8 & R9
+        Catalog --- G1 & G2
+        Catalog --- G3 & G4
     end
 
-    subgraph Formatting["4. Normalization"]
-        Findings["Normalized Findings<br/>{ ruleId, severity, line, col }"]
+    subgraph Normalization["4. Suppressions & Normalization"]
+        Suppress["Inline Suppressions (suppressions.ts)<br/>vigia-ignore-next-line + justification"]
+        Findings["Normalized Findings<br/>{ rule, severity, file, line, column }"]
     end
 
     subgraph Outputs["5. Multi-Target Reporting"]
-        StdOut["Terminal CLI<br/>(ANSI styled console)"]
-        PRComment["GitHub PR Comment<br/>(Markdown sticky comment)"]
-        SARIF["OASIS SARIF v2.1.0<br/>(sarif.ts)"]
+        StdOut["Terminal CLI<br/>(text + --fail-on threshold)"]
+        PRComment["GitHub PR Comment<br/>(Markdown executive table)"]
+        JSONOut["Structured JSON<br/>(report.ts · renderJson)"]
+        SARIF["OASIS SARIF v2.1.0<br/>(sarif.ts · v1.9.0)"]
         CodeScan["GitHub Code Scanning<br/>(Repository Security Alerts)"]
     end
 
     PR --> Files
     CLI --> Files
     Files --> TSCompiler
-    CLI -.->|"If --source supplied"| OrphanCollector
+    CLI -.->|"If --src supplied"| OrphanCollector
     TSCompiler --> AST
-    AST --> Matcher
-    OrphanCollector -.->|"TestIDs Harvested"| R9
-    Matcher --> Findings
+    AST --> Catalog
+    OrphanCollector -.->|"TestIDs Harvested"| G5
+    Catalog --> Suppress
+    G5 --> Findings
+    Suppress --> Findings
     Findings --> StdOut
     Findings --> PRComment
+    Findings --> JSONOut
     Findings --> SARIF
     SARIF --> CodeScan
 ```
@@ -279,10 +282,10 @@ Written in TypeScript. Vigía never executes your tests — it only reads them, 
 
 ## Vigía tests itself
 
-The tool that polices assertions isn't exempt from them: **over 315 tests across 6 suites**, every rule covered by both a positive and a negative fixture, and a dedicated `self-check` CI job that runs Vigía against its own `src/` on every push.
+The tool that polices assertions isn't exempt from them: **364 tests across 6 suites**, every rule covered by both a positive and a negative fixture, and a dedicated `self-check` CI job that runs Vigía against its own `src/` on every push.
 
 ```bash
-npm test              # >315 tests
+npm test              # 364 tests
 node dist/cli.js src  # Vigía, on Vigía
 ```
 
