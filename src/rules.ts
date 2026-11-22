@@ -2318,6 +2318,866 @@ export const asyncCallbackInSyncIterator: Rule = (context) => {
   return findings;
 };
 
+interface DeterminismMocks {
+  clock: boolean;
+  dateNow: boolean;
+  random: boolean;
+}
+
+const TEST_FRAMEWORK_GLOBALS = new Set(['jest', 'vi']);
+const CLEANUP_HOOKS = new Set(['afterEach', 'afterAll']);
+const LIFECYCLE_HOOKS = new Set(['beforeEach', 'afterEach', 'beforeAll', 'afterAll']);
+
+function hookNameOf(call: ts.CallExpression): string | null {
+  const callee = call.expression;
+  if (ts.isIdentifier(callee) && LIFECYCLE_HOOKS.has(callee.text)) {
+    return callee.text;
+  }
+  if (
+    ts.isPropertyAccessExpression(callee) &&
+    ts.isIdentifier(callee.expression) &&
+    (callee.expression.text === 'test' || callee.expression.text === 'it') &&
+    LIFECYCLE_HOOKS.has(callee.name.text)
+  ) {
+    return callee.name.text;
+  }
+  return null;
+}
+
+function unwrapParens(expr: ts.Expression): ts.Expression {
+  let current = expr;
+  while (ts.isParenthesizedExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function isGlobalOrNamedIdentifier(expr: ts.Expression, targetName: string): boolean {
+  const current = unwrapParens(expr);
+  if (ts.isIdentifier(current)) {
+    return current.text === targetName;
+  }
+  if (
+    ts.isPropertyAccessExpression(current) &&
+    ts.isIdentifier(current.expression) &&
+    GLOBAL_TIMER_HOSTS.has(current.expression.text)
+  ) {
+    return current.name.text === targetName;
+  }
+  return false;
+}
+
+function isSpyOnCall(
+  node: ts.CallExpression,
+  targetObject: string,
+  methodLiteral?: string,
+): boolean {
+  const callee = node.expression;
+  const isFrameworkSpy =
+    (ts.isPropertyAccessExpression(callee) &&
+      ts.isIdentifier(callee.expression) &&
+      TEST_FRAMEWORK_GLOBALS.has(callee.expression.text) &&
+      callee.name.text === 'spyOn') ||
+    (ts.isIdentifier(callee) && callee.text === 'spyOn');
+  const isSinonStub =
+    ts.isPropertyAccessExpression(callee) &&
+    ts.isIdentifier(callee.expression) &&
+    callee.expression.text === 'sinon' &&
+    (callee.name.text === 'stub' || callee.name.text === 'spy');
+
+  if (!isFrameworkSpy && !isSinonStub) return false;
+
+  const firstArg = node.arguments[0];
+  const secondArg = node.arguments[1];
+  if (!firstArg || !secondArg || !ts.isStringLiteralLike(secondArg)) return false;
+
+  if (methodLiteral !== undefined) {
+    return isGlobalOrNamedIdentifier(firstArg, targetObject) && secondArg.text === methodLiteral;
+  }
+
+  const target = unwrapParens(firstArg);
+  return (
+    ts.isIdentifier(target) &&
+    GLOBAL_TIMER_HOSTS.has(target.text) &&
+    secondArg.text === targetObject
+  );
+}
+
+function isClockMockCall(node: ts.CallExpression): boolean {
+  const callee = node.expression;
+  if (ts.isIdentifier(callee) && callee.text === 'setSystemTime') {
+    return true;
+  }
+  if (ts.isPropertyAccessExpression(callee)) {
+    const method = callee.name.text;
+    if (method === 'setSystemTime') {
+      return true;
+    }
+    if (
+      method === 'useFakeTimers' &&
+      ts.isIdentifier(callee.expression) &&
+      (TEST_FRAMEWORK_GLOBALS.has(callee.expression.text) || callee.expression.text === 'sinon')
+    ) {
+      return true;
+    }
+  }
+  return isSpyOnCall(node, 'Date');
+}
+
+function collectDeterminismMocks(root: ts.Node, includeNestedTests: boolean): DeterminismMocks {
+  const mocks: DeterminismMocks = { clock: false, dateNow: false, random: false };
+
+  function visit(node: ts.Node): void {
+    if (node !== root && ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+      const hookName = hookNameOf(node);
+      if (hookName !== null) {
+        if (CLEANUP_HOOKS.has(hookName)) return;
+      } else if (!includeNestedTests && (isSuiteCall(node) || isTestCall(node))) {
+        return;
+      }
+    }
+
+    if (ts.isCallExpression(node)) {
+      if (isClockMockCall(node)) mocks.clock = true;
+      if (isSpyOnCall(node, 'Date', 'now')) mocks.dateNow = true;
+      if (isSpyOnCall(node, 'Math', 'random')) mocks.random = true;
+    }
+
+    node.forEachChild(visit);
+  }
+
+  visit(root);
+  return mocks;
+}
+
+function mergeDeterminismMocks(a: DeterminismMocks, b: DeterminismMocks): DeterminismMocks {
+  return {
+    clock: a.clock || b.clock,
+    dateNow: a.dateNow || b.dateNow,
+    random: a.random || b.random,
+  };
+}
+
+function isExpectOrAssertOuterCall(node: ts.CallExpression): boolean {
+  const callee = node.expression;
+  const rootName = calleeName(callee);
+  if (rootName !== 'expect' && rootName !== 'assert') {
+    return false;
+  }
+  if (rootName === 'assert' && !ts.isPropertyAccessExpression(callee)) {
+    return false;
+  }
+  if (isAssertionPlanCall(node)) {
+    return false;
+  }
+  if (
+    ts.isPropertyAccessExpression(callee) &&
+    ts.isIdentifier(callee.expression) &&
+    callee.expression.text === 'expect' &&
+    callee.name.text === 'extend'
+  ) {
+    return false;
+  }
+  if (node.parent && ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node) {
+    return false;
+  }
+  if (node.parent && ts.isCallExpression(node.parent) && node.parent.expression === node) {
+    return false;
+  }
+  return true;
+}
+
+function findUnmockedInputsInAssertion(
+  assertionNode: ts.CallExpression,
+  mocks: DeterminismMocks,
+): string[] {
+  const inputs = new Set<string>();
+
+  walk(assertionNode, (node) => {
+    if (ts.isCallExpression(node)) {
+      if (ts.isPropertyAccessExpression(node.expression) && node.arguments.length === 0) {
+        const method = node.expression.name.text;
+        const target = node.expression.expression;
+        if (method === 'random' && isGlobalOrNamedIdentifier(target, 'Math') && !mocks.random) {
+          inputs.add('Math.random()');
+        } else if (
+          method === 'now' &&
+          isGlobalOrNamedIdentifier(target, 'Date') &&
+          !mocks.clock &&
+          !mocks.dateNow
+        ) {
+          inputs.add('Date.now()');
+        }
+      }
+      return;
+    }
+
+    if (
+      ts.isNewExpression(node) &&
+      isGlobalOrNamedIdentifier(node.expression, 'Date') &&
+      (!node.arguments || node.arguments.length === 0) &&
+      !mocks.clock
+    ) {
+      inputs.add('new Date()');
+    }
+  });
+
+  return Array.from(inputs);
+}
+
+function formatDeterminismHint(inputs: readonly string[]): string {
+  const hasRandom = inputs.includes('Math.random()');
+  const hasClock = inputs.some((input) => input !== 'Math.random()');
+
+  if (hasRandom && hasClock) {
+    return 'Mock both clock and randomness (e.g. jest.useFakeTimers() / vi.useFakeTimers() / setSystemTime(...) and jest.spyOn(Math, "random") / vi.spyOn(Math, "random")), or pass deterministic fixed values.';
+  }
+  if (hasRandom) {
+    return 'Stub Math.random (e.g. jest.spyOn(Math, "random").mockReturnValue(0.5) or vi.spyOn(Math, "random")) or inject a seeded PRNG.';
+  }
+  return 'Mock the system clock (e.g. jest.useFakeTimers() / vi.useFakeTimers() / setSystemTime(...)) or compare against a fixed timestamp/Date.';
+}
+
+/**
+ * Flags assertions (`expect(...)`, `assert.*`) inside `it`/`test` blocks that
+ * directly invoke unseeded/unmocked `Math.random()`, `Date.now()`, or `new Date()`
+ * without arguments when no clock or random mocking is present in the test or
+ * enclosing suite.
+ */
+export const nonDeterministicTestInput: Rule = (context) => {
+  const findings: Finding[] = [];
+
+  function inspectTest(testNode: ts.CallExpression, inheritedMocks: DeterminismMocks): void {
+    const testBody = bodyOf(testNode);
+    if (!testBody) return;
+
+    const testMocks = mergeDeterminismMocks(
+      inheritedMocks,
+      collectDeterminismMocks(testBody, true),
+    );
+    const title = titleOf(testNode);
+
+    function visitAssertions(node: ts.Node): void {
+      if (ts.isCallExpression(node) && isExpectOrAssertOuterCall(node)) {
+        const inputs = findUnmockedInputsInAssertion(node, testMocks);
+        if (inputs.length > 0) {
+          findings.push(
+            finding(
+              context,
+              node,
+              'non-deterministic-test-input',
+              'P2',
+              `Assertion in "${title}" directly invokes non-deterministic ${inputs.join(', ')} without mocking.`,
+              formatDeterminismHint(inputs),
+            ),
+          );
+        }
+        return;
+      }
+      node.forEachChild(visitAssertions);
+    }
+
+    visitAssertions(testBody);
+  }
+
+  function inspectScope(scopeRoot: ts.Node, inheritedMocks: DeterminismMocks): void {
+    const suiteMocks = mergeDeterminismMocks(
+      inheritedMocks,
+      collectDeterminismMocks(scopeRoot, false),
+    );
+
+    function visit(node: ts.Node): void {
+      if (node !== scopeRoot && ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+        if (hookNameOf(node) !== null) {
+          return;
+        }
+        if (isSuiteCall(node)) {
+          const suiteBody = bodyOf(node);
+          if (suiteBody) {
+            inspectScope(suiteBody, suiteMocks);
+          }
+          return;
+        }
+        if (isTestCall(node)) {
+          inspectTest(node, suiteMocks);
+          return;
+        }
+      }
+      node.forEachChild(visit);
+    }
+
+    visit(scopeRoot);
+  }
+
+  inspectScope(context.source, { clock: false, dateNow: false, random: false });
+  return findings;
+};
+
+const MUTATING_COLLECTION_METHODS = new Set([
+  'push',
+  'pop',
+  'shift',
+  'unshift',
+  'splice',
+  'sort',
+  'reverse',
+  'fill',
+  'copyWithin',
+  'add',
+  'set',
+  'delete',
+  'clear',
+]);
+
+const RESET_METHODS = new Set(['clear', 'reset', 'resetAll', 'restore']);
+
+function collectBindingNames(name: ts.BindingName | ts.Expression, out: Set<string>): void {
+  if (ts.isIdentifier(name)) {
+    out.add(name.text);
+    return;
+  }
+  if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
+    for (const element of name.elements) {
+      if (ts.isBindingElement(element)) {
+        collectBindingNames(element.name, out);
+      }
+    }
+    return;
+  }
+  if (ts.isArrayLiteralExpression(name)) {
+    for (const element of name.elements) {
+      collectBindingNames(element, out);
+    }
+    return;
+  }
+  if (ts.isObjectLiteralExpression(name)) {
+    for (const prop of name.properties) {
+      if (ts.isShorthandPropertyAssignment(prop)) {
+        out.add(prop.name.text);
+      } else if (ts.isPropertyAssignment(prop)) {
+        collectBindingNames(prop.initializer, out);
+      } else if (ts.isSpreadAssignment(prop)) {
+        collectBindingNames(prop.expression, out);
+      }
+    }
+    return;
+  }
+  if (ts.isSpreadElement(name)) {
+    collectBindingNames(name.expression, out);
+  } else if (ts.isParenthesizedExpression(name)) {
+    collectBindingNames(name.expression, out);
+  }
+}
+
+type FunctionWithBody =
+  | ts.FunctionDeclaration
+  | ts.FunctionExpression
+  | ts.ArrowFunction
+  | ts.MethodDeclaration
+  | ts.GetAccessorDeclaration
+  | ts.SetAccessorDeclaration
+  | ts.ConstructorDeclaration;
+
+function isFunctionWithBody(node: ts.Node): node is FunctionWithBody {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isConstructorDeclaration(node)
+  );
+}
+
+function collectFunctionVarDeclarations(root: ts.Node, out: Set<string>): void {
+  function visit(node: ts.Node): void {
+    if (node !== root && isFunctionWithBody(node)) return;
+    if (
+      ts.isVariableStatement(node) &&
+      (node.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
+    ) {
+      for (const decl of node.declarationList.declarations) {
+        collectBindingNames(decl.name, out);
+      }
+    } else if (
+      ts.isForStatement(node) &&
+      node.initializer &&
+      ts.isVariableDeclarationList(node.initializer) &&
+      (node.initializer.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
+    ) {
+      for (const decl of node.initializer.declarations) {
+        collectBindingNames(decl.name, out);
+      }
+    }
+    node.forEachChild(visit);
+  }
+
+  visit(root);
+}
+
+function collectChildScopeShadows(node: ts.Node, isScopeRoot: boolean): Set<string> {
+  const shadows = new Set<string>();
+  if (isScopeRoot) return shadows;
+
+  if (isFunctionWithBody(node)) {
+    for (const param of node.parameters) {
+      collectBindingNames(param.name, shadows);
+    }
+    if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.name) {
+      shadows.add(node.name.text);
+    }
+    if (node.body) {
+      collectFunctionVarDeclarations(node.body, shadows);
+    }
+  }
+
+  if (ts.isBlock(node)) {
+    for (const stmt of node.statements) {
+      if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          collectBindingNames(decl.name, shadows);
+        }
+      } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
+        shadows.add(stmt.name.text);
+      }
+    }
+  } else if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+    if (node.initializer && ts.isVariableDeclarationList(node.initializer)) {
+      for (const decl of node.initializer.declarations) {
+        collectBindingNames(decl.name, shadows);
+      }
+    }
+  } else if (ts.isCatchClause(node) && node.variableDeclaration) {
+    collectBindingNames(node.variableDeclaration.name, shadows);
+  }
+
+  return shadows;
+}
+
+function rootIdentifierText(expr: ts.Expression): string | null {
+  let current = expr;
+  while (true) {
+    if (
+      ts.isParenthesizedExpression(current) ||
+      ts.isNonNullExpression(current) ||
+      ts.isAsExpression(current)
+    ) {
+      current = current.expression;
+    } else if (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
+      current = current.expression;
+    } else {
+      break;
+    }
+  }
+  return ts.isIdentifier(current) ? current.text : null;
+}
+
+function isAssignmentOperator(kind: ts.SyntaxKind): boolean {
+  return kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment;
+}
+
+function isIncrementOrDecrement(node: ts.Node): node is ts.PrefixUnaryExpression | ts.PostfixUnaryExpression {
+  return (
+    (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+    (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+  );
+}
+
+function isAsyncOrFluentApiCall(call: ts.CallExpression): boolean {
+  if (call.parent && ts.isAwaitExpression(call.parent)) {
+    return true;
+  }
+  return Boolean(
+    call.parent && ts.isPropertyAccessExpression(call.parent) && call.parent.expression === call,
+  );
+}
+
+function collectLocalFunctions(
+  statements: readonly ts.Statement[],
+  inherited: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+): Map<string, ts.FunctionLikeDeclaration> {
+  const helpers = new Map<string, ts.FunctionLikeDeclaration>(inherited);
+
+  for (const stmt of statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+      helpers.set(stmt.name.text, stmt);
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (
+          ts.isIdentifier(decl.name) &&
+          decl.initializer &&
+          (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
+        ) {
+          helpers.set(decl.name.text, decl.initializer);
+        }
+      }
+    }
+  }
+
+  return helpers;
+}
+
+interface ResetStatus {
+  directReset: boolean;
+  collectionOrPropReset: boolean;
+}
+
+function inspectHookResets(
+  root: ts.Node,
+  varName: string,
+  localHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+  visitedHelpers: Set<string>,
+  result: ResetStatus,
+): void {
+  function visit(node: ts.Node): void {
+    const childShadows = collectChildScopeShadows(node, false);
+    if (childShadows.has(varName)) return;
+
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const left = unwrapParens(node.left);
+      if (ts.isIdentifier(left) && left.text === varName) {
+        result.directReset = true;
+      } else if (ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) {
+        const assigned = new Set<string>();
+        collectBindingNames(left, assigned);
+        if (assigned.has(varName)) {
+          result.directReset = true;
+        }
+      } else if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) {
+        if (rootIdentifierText(left) === varName) {
+          const isNonZeroLength =
+            ts.isPropertyAccessExpression(left) &&
+            left.name.text === 'length' &&
+            !(ts.isNumericLiteral(node.right) && node.right.text === '0');
+          if (!isNonZeroLength) {
+            result.collectionOrPropReset = true;
+          }
+        }
+      }
+    } else if (ts.isCallExpression(node)) {
+      if (ts.isPropertyAccessExpression(node.expression)) {
+        const method = node.expression.name.text;
+        const target = node.expression.expression;
+        if (rootIdentifierText(target) === varName) {
+          const isZeroSplice =
+            method === 'splice' &&
+            node.arguments[0] !== undefined &&
+            ts.isNumericLiteral(node.arguments[0]) &&
+            node.arguments[0].text === '0';
+          if (RESET_METHODS.has(method) || isZeroSplice) {
+            result.collectionOrPropReset = true;
+          }
+        }
+      } else if (ts.isIdentifier(node.expression)) {
+        const helperName = node.expression.text;
+        const helperFn = localHelpers.get(helperName);
+        if (helperFn && !visitedHelpers.has(helperName)) {
+          visitedHelpers.add(helperName);
+          inspectHookResets(helperFn, varName, localHelpers, visitedHelpers, result);
+        }
+      }
+    }
+
+    node.forEachChild(visit);
+  }
+
+  visit(root);
+}
+
+interface ScopeHooksSummary {
+  beforeEach: ResetStatus;
+  afterEach: ResetStatus;
+}
+
+function collectDirectHooksInScope(
+  scopeRoot: ts.Node,
+  varName: string,
+  localHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+): ScopeHooksSummary {
+  const summary: ScopeHooksSummary = {
+    beforeEach: { directReset: false, collectionOrPropReset: false },
+    afterEach: { directReset: false, collectionOrPropReset: false },
+  };
+
+  function visit(node: ts.Node): void {
+    if (node !== scopeRoot) {
+      if (ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+        const hookName = hookNameOf(node);
+        if (hookName !== null) {
+          if (hookName === 'beforeEach' || hookName === 'afterEach') {
+            const arg = node.arguments[0];
+            const target = summary[hookName];
+            if (arg && (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg))) {
+              inspectHookResets(arg, varName, localHelpers, new Set(), target);
+            } else if (arg && ts.isIdentifier(arg)) {
+              const helperFn = localHelpers.get(arg.text);
+              if (helperFn) {
+                inspectHookResets(helperFn, varName, localHelpers, new Set([arg.text]), target);
+              }
+            }
+          }
+          return;
+        }
+        if (isSuiteCall(node) || isTestCall(node)) return;
+      }
+      if (isFunctionWithBody(node)) return;
+    }
+
+    node.forEachChild(visit);
+  }
+
+  visit(scopeRoot);
+  return summary;
+}
+
+interface TestMutationInfo {
+  readonly direct: boolean;
+  readonly property: boolean;
+  readonly hookChain: readonly ScopeHooksSummary[];
+}
+
+function inspectTestMutations(
+  testBody: ts.Node,
+  varName: string,
+): { direct: boolean; property: boolean } {
+  let direct = false;
+  let property = false;
+
+  function visit(node: ts.Node): void {
+    const childShadows = collectChildScopeShadows(node, false);
+    if (childShadows.has(varName)) return;
+
+    if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
+      const left = unwrapParens(node.left);
+      if (ts.isIdentifier(left) && left.text === varName) {
+        direct = true;
+      } else if (ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) {
+        const assigned = new Set<string>();
+        collectBindingNames(left, assigned);
+        if (assigned.has(varName)) {
+          direct = true;
+        }
+      } else if (
+        (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) &&
+        rootIdentifierText(left) === varName
+      ) {
+        property = true;
+      }
+    } else if (isIncrementOrDecrement(node)) {
+      const operand = unwrapParens(node.operand);
+      if (ts.isIdentifier(operand) && operand.text === varName) {
+        direct = true;
+      } else if (
+        (ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand)) &&
+        rootIdentifierText(operand) === varName
+      ) {
+        property = true;
+      }
+    } else if (ts.isDeleteExpression(node)) {
+      const target = unwrapParens(node.expression);
+      if (
+        (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
+        rootIdentifierText(target) === varName
+      ) {
+        property = true;
+      }
+    } else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const obj = node.expression.expression;
+      const method = node.expression.name.text;
+      if (MUTATING_COLLECTION_METHODS.has(method) && rootIdentifierText(obj) === varName) {
+        if ((method === 'set' || method === 'delete' || method === 'add') && isAsyncOrFluentApiCall(node)) {
+          // Async HTTP/DB client calls like `await api.delete('/item')` are not Set/Map mutations.
+        } else {
+          property = true;
+        }
+      } else if (
+        ts.isIdentifier(obj) &&
+        obj.text === 'Object' &&
+        method === 'assign' &&
+        node.arguments[0] &&
+        rootIdentifierText(node.arguments[0]) === varName
+      ) {
+        property = true;
+      }
+    }
+
+    node.forEachChild(visit);
+  }
+
+  visit(testBody);
+  return { direct, property };
+}
+
+function statusResetsVariable(status: ResetStatus, requiresDirectReset: boolean): boolean {
+  return requiresDirectReset ? status.directReset : status.directReset || status.collectionOrPropReset;
+}
+
+function areMutationsProtectedByHooks(mutations: readonly TestMutationInfo[]): boolean {
+  const requiresDirectReset = mutations.some((m) => m.direct);
+
+  const rootHooks = mutations[0]?.hookChain[0];
+  if (
+    rootHooks &&
+    (statusResetsVariable(rootHooks.beforeEach, requiresDirectReset) ||
+      statusResetsVariable(rootHooks.afterEach, requiresDirectReset))
+  ) {
+    return true;
+  }
+
+  const allHaveBeforeEach = mutations.every((m) =>
+    m.hookChain.some((h) => statusResetsVariable(h.beforeEach, requiresDirectReset)),
+  );
+  if (allHaveBeforeEach) return true;
+
+  const allHaveAfterEach = mutations.every((m) =>
+    m.hookChain.some((h) => statusResetsVariable(h.afterEach, requiresDirectReset)),
+  );
+  if (allHaveAfterEach) return true;
+
+  const minDepth = Math.min(...mutations.map((m) => m.hookChain.length));
+  for (let depth = 1; depth < minDepth; depth += 1) {
+    const first = mutations[0]?.hookChain[depth];
+    if (first && mutations.every((m) => m.hookChain[depth] === first)) {
+      if (
+        statusResetsVariable(first.beforeEach, requiresDirectReset) ||
+        statusResetsVariable(first.afterEach, requiresDirectReset)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Detects module- or describe-scoped `let` variables mutated inside multiple
+ * `it`/`test` bodies without a `beforeEach`/`afterEach` hook resetting them,
+ * which causes order-dependent test pollution.
+ */
+export const sharedMutableTestState: Rule = (context) => {
+  const findings: Finding[] = [];
+
+  function inspectVariableInScope(
+    scopeRoot: ts.SourceFile | ts.Block,
+    varName: string,
+    declNode: ts.VariableDeclaration,
+    localHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+  ): void {
+    const mutations: TestMutationInfo[] = [];
+
+    function walkSubtree(
+      node: ts.Node,
+      currentScope: ts.Node,
+      currentHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+      hookChain: ScopeHooksSummary[],
+    ): void {
+      if (node !== scopeRoot) {
+        const shadows = collectChildScopeShadows(node, false);
+        if (shadows.has(varName)) return;
+
+        if (ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+          if (hookNameOf(node) !== null) return;
+
+          if (isSuiteCall(node)) {
+            const suiteFn = testCallbackOf(node);
+            if (suiteFn && ts.isBlock(suiteFn.body)) {
+              const suiteFnShadows = collectChildScopeShadows(suiteFn, false);
+              if (suiteFnShadows.has(varName)) return;
+              const suiteShadows = collectChildScopeShadows(suiteFn.body, false);
+              if (suiteShadows.has(varName)) return;
+
+              const nestedHelpers = collectLocalFunctions(suiteFn.body.statements, currentHelpers);
+              const suiteHooks = collectDirectHooksInScope(suiteFn.body, varName, nestedHelpers);
+              walkSubtree(suiteFn.body, suiteFn.body, nestedHelpers, [...hookChain, suiteHooks]);
+            }
+            return;
+          }
+
+          if (isTestCall(node)) {
+            const testFn = testCallbackOf(node);
+            if (testFn) {
+              const testMutation = inspectTestMutations(testFn, varName);
+              if (testMutation.direct || testMutation.property) {
+                mutations.push({
+                  ...testMutation,
+                  hookChain: [...hookChain],
+                });
+              }
+            }
+            return;
+          }
+        }
+      }
+
+      node.forEachChild((child) => walkSubtree(child, currentScope, currentHelpers, hookChain));
+    }
+
+    const rootHooks = collectDirectHooksInScope(scopeRoot, varName, localHelpers);
+    walkSubtree(scopeRoot, scopeRoot, localHelpers, [rootHooks]);
+
+    if (mutations.length < 2) return;
+    if (areMutationsProtectedByHooks(mutations)) return;
+
+    findings.push(
+      finding(
+        context,
+        declNode,
+        'shared-mutable-test-state',
+        'P2',
+        `Shared mutable "let ${varName}" is mutated across ${mutations.length} tests without a beforeEach/afterEach reset hook.`,
+        `Reset "${varName}" in beforeEach()/afterEach(), or declare a fresh local variable inside each test to prevent order-dependent test pollution.`,
+      ),
+    );
+  }
+
+  function analyzeScope(
+    scopeRoot: ts.SourceFile | ts.Block,
+    inheritedHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+  ): void {
+    const localHelpers = collectLocalFunctions(scopeRoot.statements, inheritedHelpers);
+
+    for (const stmt of scopeRoot.statements) {
+      if (
+        ts.isVariableStatement(stmt) &&
+        (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0
+      ) {
+        for (const decl of stmt.declarationList.declarations) {
+          const names = new Set<string>();
+          collectBindingNames(decl.name, names);
+          for (const name of names) {
+            inspectVariableInScope(scopeRoot, name, decl, localHelpers);
+          }
+        }
+      }
+    }
+
+    function visitChildSuites(node: ts.Node): void {
+      if (node !== scopeRoot && ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+        if (hookNameOf(node) !== null) return;
+
+        if (isSuiteCall(node)) {
+          const suiteBody = bodyOf(node);
+          if (suiteBody && ts.isBlock(suiteBody)) {
+            analyzeScope(suiteBody, localHelpers);
+          }
+          return;
+        }
+        if (isTestCall(node)) {
+          return;
+        }
+      }
+      node.forEachChild(visitChildSuites);
+    }
+
+    visitChildSuites(scopeRoot);
+  }
+
+  analyzeScope(context.source, new Map());
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
@@ -2344,6 +3204,8 @@ export const RULE_CATALOG: readonly RuleDescriptor[] = [
   { id: 'unreturned-promise-assertion', severity: 'P1', rule: unreturnedPromiseAssertion },
   { id: 'swallowed-assertion-error', severity: 'P1', rule: swallowedAssertionError },
   { id: 'async-callback-in-sync-iterator', severity: 'P1', rule: asyncCallbackInSyncIterator },
+  { id: 'non-deterministic-test-input', severity: 'P2', rule: nonDeterministicTestInput },
+  { id: 'shared-mutable-test-state', severity: 'P2', rule: sharedMutableTestState },
 ];
 
 export function getRuleById(id: string): Rule | undefined {
