@@ -78,6 +78,8 @@ const RULE_DESCRIPTIONS: Record<string, string> = {
   'unreturned-promise-assertion': 'Promise chain containing assertions in a synchronous test is not returned or awaited.',
   'swallowed-assertion-error': 'Try/catch block or chained .catch() silently swallows AssertionError without rethrowing or failing the test.',
   'async-callback-in-sync-iterator': 'Async callback with assertions inside a synchronous iterator (.forEach/.filter/.map) is not awaited before the test ends.',
+  'non-deterministic-test-input': 'Assertion directly invokes unmocked Math.random(), Date.now(), or new Date() without clock or randomness mocking.',
+  'shared-mutable-test-state': 'Shared module- or describe-scoped let variable is mutated across multiple tests without a beforeEach/afterEach reset hook.',
   'unjustified-suppression': 'Inline suppression comment is missing required justification reason.',
   'unused-suppression': 'Inline suppression comment does not match any active finding on the target line.',
 };
@@ -86,7 +88,7 @@ const RULE_DESCRIPTIONS: Record<string, string> = {
  * Transforms Vigía analysis findings into the OASIS SARIF v2.1.0 standard,
  * enabling seamless integration with GitHub Code Scanning alerts.
  */
-export function renderSarif(result: AnalysisResult, toolVersion = '1.9.0'): string {
+export function renderSarif(result: AnalysisResult, toolVersion = '1.10.0'): string {
   const rulesMap = new Map<string, SarifRule>();
 
   for (const f of result.findings) {
