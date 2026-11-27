@@ -81,8 +81,9 @@ it('renders card', () => { ... });
 
 Vigía requires a non-empty justification (`-- <reason>`). Orphan or unjustified suppressions are flagged as `unused-suppression` (P3) or `unjustified-suppression` (P2) to keep the test suite disciplined.
 
-### Executive PR Reports, JSON & SARIF Code Scanning
+### Executive PR Reports, Terminal Codeframes, JSON & SARIF Code Scanning
 
+- **Terminal Codeframe Snippets**: Default terminal output renders `+/- 1` line context with a `>` line marker and `^` column caret at the exact offending AST node (`renderCodeframeSnippet`), alongside `--quiet` / `-q` (P1-only CI gate) and `--list-rules` (prints the full `RULE_CATALOG` as a formatted table, Markdown, or JSON).
 - **Executive Markdown Table**: Emits GitHub PR comments with an executive summary table and file-by-file triage actions (`--format markdown`).
 - **Structured JSON**: Machine-readable findings and severity totals for custom pipelines (`--format json`).
 - **OASIS SARIF v2.1.0 (v1.11.0)**: Native integration with GitHub Code Scanning alerts covering every rule in `RULE_CATALOG` (`--format sarif -o results.sarif`).
@@ -287,6 +288,8 @@ You can also run it as a CLI, outside of CI:
 npx vigia src/**/*.test.ts --src src --format markdown
 npx vigia src --format sarif -o results.sarif
 npx vigia src --format json -o vigia-report.json
+npx vigia src --quiet
+npx vigia --list-rules --format json
 npx vigia src --fail-on p2 --disable-rule skipped-test
 npx vigia src --update-baseline --baseline .vigia-baseline.json
 npx vigia src --baseline .vigia-baseline.json

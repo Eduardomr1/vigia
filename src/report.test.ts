@@ -330,6 +330,15 @@ describe('renderCodeframeSnippet', () => {
     expect(renderCodeframeSnippet(sampleSource, 0, 1)).toBe('');
     expect(renderCodeframeSnippet(sampleSource, 99, 1)).toBe('');
   });
+
+  it('handles CRLF line endings and clamps invalid or out-of-range columns', () => {
+    const crlf = "const a = 1;\r\nexpect(a).toBe(1);\r\nconst b = 2;";
+    const clampedHigh = renderCodeframeSnippet(crlf, 2, 999, { contextLines: 0 });
+    expect(clampedHigh).toBe(['> 2 | expect(a).toBe(1);', '    |                   ^'].join('\n'));
+
+    const clampedLow = renderCodeframeSnippet(crlf, 2, 0, { contextLines: 0 });
+    expect(clampedLow).toBe(['> 2 | expect(a).toBe(1);', '    | ^'].join('\n'));
+  });
 });
 
 describe('renderTerminalReport', () => {
