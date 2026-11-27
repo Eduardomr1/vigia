@@ -57,7 +57,7 @@ const SEVERITY_TO_LEVEL: Record<Severity, 'error' | 'warning' | 'note'> = {
   P3: 'note',
 };
 
-const RULE_DESCRIPTIONS: Record<string, string> = {
+export const RULE_DESCRIPTIONS: Record<string, string> = {
   'no-assertion': 'Test contains no assertions and cannot fail.',
   'expect-without-matcher': 'Expect call has no matcher invoked.',
   'tautology': 'Assertion compares a literal against itself.',

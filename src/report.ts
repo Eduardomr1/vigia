@@ -6,9 +6,142 @@
  * triage of blocker issues.
  */
 
+import { RULE_CATALOG, type RuleDescriptor } from './rules';
+import { RULE_DESCRIPTIONS } from './sarif';
 import type { AnalysisResult, Finding, Severity } from './types';
 
 const SEVERITY_ORDER: Record<Severity, number> = { P1: 0, P2: 1, P3: 2 };
+
+export interface CodeframeOptions {
+  readonly contextLines?: number;
+}
+
+/**
+ * Renders a 1-based source codeframe around `line` with `+/- contextLines`
+ * (default 1) and a `^` caret aligned to `column`.
+ */
+export function renderCodeframeSnippet(
+  source: string,
+  line: number,
+  column: number,
+  options: CodeframeOptions = {},
+): string {
+  if (!source || !Number.isFinite(line) || line < 1) {
+    return '';
+  }
+
+  const lines = source.split(/\r?\n/);
+  if (lines.length > 1 && lines[lines.length - 1] === '' && line < lines.length) {
+    lines.pop();
+  }
+
+  const targetLine = Math.floor(line);
+  if (targetLine > lines.length) {
+    return '';
+  }
+
+  const context =
+    options.contextLines !== undefined && Number.isFinite(options.contextLines)
+      ? Math.max(0, Math.floor(options.contextLines))
+      : 1;
+
+  const startLine = Math.max(1, targetLine - context);
+  const endLine = Math.min(lines.length, targetLine + context);
+  const gutterWidth = String(endLine).length;
+  const output: string[] = [];
+
+  for (let current = startLine; current <= endLine; current += 1) {
+    const lineText = lines[current - 1] ?? '';
+    const marker = current === targetLine ? '>' : ' ';
+    const lineNumber = String(current).padStart(gutterWidth, ' ');
+    output.push(`${marker} ${lineNumber} | ${lineText}`);
+
+    if (current === targetLine) {
+      const safeColumn = Number.isFinite(column) && column >= 1 ? Math.floor(column) : 1;
+      const offset = Math.min(safeColumn - 1, lineText.length);
+      const prefix = lineText.slice(0, offset).replace(/[^\t]/g, ' ');
+      output.push(`  ${' '.repeat(gutterWidth)} | ${prefix}^`);
+    }
+  }
+
+  return output.join('\n');
+}
+
+/**
+ * Renders findings for terminal display, embedding codeframe snippets when
+ * source text is available in `sources`.
+ */
+export function renderTerminalReport(
+  result: AnalysisResult,
+  sources?: ReadonlyMap<string, string>,
+): string {
+  if (result.findings.length === 0) {
+    return `No findings in ${result.filesAnalyzed} file(s).\n`;
+  }
+
+  const counts = countBySeverity(result.findings);
+  const blocks: string[] = [];
+
+  for (const f of result.findings) {
+    const header = `${f.file}:${f.line}:${f.column}  ${f.severity}  ${f.rule}  ${f.message}`;
+    const source = sources?.get(f.file);
+    const snippet = source !== undefined ? renderCodeframeSnippet(source, f.line, f.column) : '';
+    blocks.push(snippet ? `${header}\n${snippet}` : header);
+  }
+
+  const hasSnippets = blocks.some((block) => block.includes('\n'));
+  const separator = hasSnippets ? '\n\n' : '\n';
+  const summary = `${result.findings.length} finding(s): ${counts.P1} P1, ${counts.P2} P2, ${counts.P3} P3\n`;
+  return `${blocks.join(separator)}\n\n${summary}`;
+}
+
+export interface RuleCatalogEntrySummary {
+  readonly id: string;
+  readonly severity: Severity;
+  readonly description: string;
+}
+
+/**
+ * Formats all registered AST rules in `RULE_CATALOG` as a terminal table,
+ * Markdown table, or structured JSON payload.
+ */
+export function renderRuleCatalog(
+  entries: readonly RuleDescriptor[] = RULE_CATALOG,
+  format = 'text',
+): string {
+  const summaries: RuleCatalogEntrySummary[] = entries.map((entry) => ({
+    id: entry.id,
+    severity: entry.severity,
+    description: RULE_DESCRIPTIONS[entry.id] ?? `Test quality rule: ${entry.id}`,
+  }));
+
+  const normalized = format.trim().toLowerCase();
+  if (normalized === 'json') {
+    return `${JSON.stringify({ totalRules: summaries.length, rules: summaries }, null, 2)}\n`;
+  }
+
+  if (normalized === 'markdown') {
+    const rows = [
+      `## Vigía AST Rule Catalog (${summaries.length} rules)`,
+      '',
+      '| Rule ID | Severity | Description |',
+      '| :--- | :---: | :--- |',
+      ...summaries.map(
+        (r) => `| \`${r.id}\` | **${r.severity}** | ${r.description.replace(/\|/g, '\\|')} |`,
+      ),
+    ];
+    return `${rows.join('\n')}\n`;
+  }
+
+  const idWidth = Math.max('Rule ID'.length, ...summaries.map((r) => r.id.length));
+  const sevWidth = Math.max('Severity'.length, ...summaries.map((r) => r.severity.length));
+  const header = `${'Rule ID'.padEnd(idWidth)}  ${'Severity'.padEnd(sevWidth)}  Description`;
+  const divider = `${'-'.repeat(idWidth)}  ${'-'.repeat(sevWidth)}  ${'-'.repeat(40)}`;
+  const rows = summaries.map(
+    (r) => `${r.id.padEnd(idWidth)}  ${r.severity.padEnd(sevWidth)}  ${r.description}`,
+  );
+  return [`Vigía AST Rule Catalog (${summaries.length} rules)`, '', header, divider, ...rows, ''].join('\n');
+}
 
 /**
  * Renders an executive markdown table of findings sorted by severity and location.

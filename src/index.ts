@@ -1,8 +1,16 @@
 export { analyzeFiles, analyzeSource, collectTestFiles, isTestFile } from './analyze';
 export { applySuppressions, extractSuppressions } from './suppressions';
 export type { InlineSuppression } from './suppressions';
-export { countBySeverity, renderExecutiveTable, renderJson, renderReport } from './report';
-export type { JsonReport } from './report';
+export {
+  countBySeverity,
+  renderCodeframeSnippet,
+  renderExecutiveTable,
+  renderJson,
+  renderReport,
+  renderRuleCatalog,
+  renderTerminalReport,
+} from './report';
+export type { CodeframeOptions, JsonReport, RuleCatalogEntrySummary } from './report';
 export { parseArgs, resolveFailOn, runCli, shouldFail } from './cli';
 export type { Args, CliRunResult, FailOnSeverity } from './cli';
 export { renderSarif, validateSarifCompliance } from './sarif';

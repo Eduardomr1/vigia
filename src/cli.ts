@@ -6,8 +6,12 @@
  *   vigia --src ./src          source root, enables detection of orphan
  *                              negative assertions
  *   vigia --format markdown    emits the comment ready to post on PR
+ *   vigia --format json        emits structured JSON findings report
  *   vigia --format sarif       emits OASIS SARIF v2.1.0 for GitHub Code Scanning
  *   vigia -o results.sarif     redirects output to a file
+ *   vigia --fail-on p2         fails on P1 or P2 findings (default: p1)
+ *   vigia --quiet              P1-only gate: suppresses P2/P3 findings and exits 1 only on P1
+ *   vigia --list-rules         lists all registered AST rules (text, markdown, or json)
  *
  * Exit code 1 when there's a P1 finding: that's what fails the CI job.
  */
@@ -15,9 +19,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { analyzeFiles, collectTestFiles } from './analyze';
-import { countBySeverity, renderJson, renderReport } from './report';
+import {
+  countBySeverity,
+  renderJson,
+  renderReport,
+  renderRuleCatalog,
+  renderTerminalReport,
+} from './report';
+import { RULE_CATALOG } from './rules';
 import { renderSarif } from './sarif';
-import type { Finding } from './types';
+import type { AnalysisResult, Finding } from './types';
 
 export type FailOnSeverity = 'P1' | 'P2' | 'P3';
 
@@ -28,6 +39,8 @@ export interface Args {
   readonly sourceRoot?: string;
   readonly output?: string;
   readonly failOn?: FailOnSeverity;
+  readonly listRules: boolean;
+  readonly quiet: boolean;
 }
 
 export interface CliRunResult {
@@ -66,6 +79,8 @@ export function parseArgs(argv: readonly string[]): Args {
   let sourceRoot: string | undefined;
   let output: string | undefined;
   let failOn: FailOnSeverity | undefined;
+  let listRules = false;
+  let quiet = false;
   let collectingFiles = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -74,6 +89,18 @@ export function parseArgs(argv: readonly string[]): Args {
 
     if (arg === '--files') {
       collectingFiles = true;
+      continue;
+    }
+
+    if (arg === '--list-rules') {
+      listRules = true;
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg === '--quiet' || arg === '-q') {
+      quiet = true;
+      collectingFiles = false;
       continue;
     }
 
@@ -163,52 +190,86 @@ export function parseArgs(argv: readonly string[]): Args {
     files,
     format: format.trim(),
     root: root ?? '.',
+    listRules,
+    quiet,
     ...(sourceRoot ? { sourceRoot } : {}),
     ...(output ? { output } : {}),
     ...(failOn ? { failOn } : {}),
   };
 }
 
+function readFindingSources(findings: readonly Finding[]): Map<string, string> {
+  const sources = new Map<string, string>();
+  for (const f of findings) {
+    if (sources.has(f.file)) continue;
+    try {
+      sources.set(f.file, fs.readFileSync(f.file, 'utf8'));
+    } catch {
+      // File may not exist on disk (e.g. synthetic test inputs); skip codeframe.
+    }
+  }
+  return sources;
+}
+
+function emitCliOutput(
+  outputText: string,
+  output: string | undefined,
+  writeStdout: boolean,
+): void {
+  const finalContent = outputText.endsWith('\n') ? outputText : `${outputText}\n`;
+  if (output) {
+    const dir = path.dirname(output);
+    if (dir && dir !== '.') {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(output, finalContent, 'utf8');
+  } else if (writeStdout) {
+    process.stdout.write(finalContent);
+  }
+}
+
 export function runCli(
   argv: readonly string[] = process.argv.slice(2),
   options?: { writeStdout?: boolean },
 ): CliRunResult {
-  const { files, format, root, sourceRoot, output, failOn } = parseArgs(argv);
+  const { files, format, root, sourceRoot, output, failOn, listRules, quiet } = parseArgs(argv);
+  const normalizedFormat = format.toLowerCase();
+  const writeStdout = options?.writeStdout ?? true;
+
+  if (listRules) {
+    const outputText = renderRuleCatalog(RULE_CATALOG, normalizedFormat);
+    emitCliOutput(outputText, output, writeStdout);
+    return {
+      exitCode: 0,
+      outputText,
+      ...(output ? { outputFile: output } : {}),
+    };
+  }
+
   const targets = files.length > 0 ? files : collectTestFiles(root);
-  const result = analyzeFiles(targets, sourceRoot ? { sourceRoot } : {});
+  const rawResult = analyzeFiles(targets, sourceRoot ? { sourceRoot } : {});
+  const result: AnalysisResult = quiet
+    ? {
+        filesAnalyzed: rawResult.filesAnalyzed,
+        findings: rawResult.findings.filter((f) => f.severity === 'P1'),
+      }
+    : rawResult;
 
   let outputText = '';
-  const normalizedFormat = format.toLowerCase();
-
   if (normalizedFormat === 'sarif') {
     outputText = renderSarif(result);
   } else if (normalizedFormat === 'markdown') {
     outputText = `${renderReport(result)}\n`;
   } else if (normalizedFormat === 'json') {
     outputText = `${renderJson(result)}\n`;
-  } else if (result.findings.length === 0) {
-    outputText = `No findings in ${result.filesAnalyzed} file(s).\n`;
   } else {
-    const lines = result.findings.map(
-      (f) => `${f.file}:${f.line}:${f.column}  ${f.severity}  ${f.rule}  ${f.message}`,
-    );
-    const counts = countBySeverity(result.findings);
-    lines.push(`\n${result.findings.length} finding(s): ${counts.P1} P1, ${counts.P2} P2, ${counts.P3} P3\n`);
-    outputText = lines.join('\n');
+    const sources = readFindingSources(result.findings);
+    outputText = renderTerminalReport(result, sources);
   }
 
-  if (output) {
-    const dir = path.dirname(output);
-    if (dir && dir !== '.') {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    const finalContent = outputText.endsWith('\n') ? outputText : `${outputText}\n`;
-    fs.writeFileSync(output, finalContent, 'utf8');
-  } else if (options?.writeStdout ?? true) {
-    process.stdout.write(outputText.endsWith('\n') ? outputText : `${outputText}\n`);
-  }
+  emitCliOutput(outputText, output, writeStdout);
 
-  const failThreshold = failOn ?? 'P1';
+  const failThreshold = quiet ? 'P1' : (failOn ?? 'P1');
   const exitCode = shouldFail(result.findings, failThreshold) ? 1 : 0;
   return {
     exitCode,
