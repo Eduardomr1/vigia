@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { analyzeFiles, collectTestFiles, isFlowFile, isTestFile } from './analyze';
-import { getRuleById } from './rules';
+import { runCli } from './cli';
+import { getRuleById, RULE_CATALOG } from './rules';
 
 describe('isTestFile', () => {
   it.each(['a.test.ts', 'b.spec.ts', 'c.test.tsx', 'd.spec.js'])(
@@ -247,5 +248,108 @@ describe('collectTestFiles', () => {
 
   it('tolerates a nonexistent directory', () => {
     expect(collectTestFiles(path.join(dir, 'no-existe'))).toEqual([]);
+  });
+});
+
+describe('CLI integration: codeframes, --list-rules, and --quiet', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vigia-cli-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function write(name: string, code: string): string {
+    const full = path.join(dir, name);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, code, 'utf8');
+    return full;
+  }
+
+  it('renders terminal codeframe snippets with +/- 1 context and column caret', () => {
+    const file = write(
+      'codeframe.test.ts',
+      [
+        "describe('suite', () => {",
+        "  it('tautological check', () => {",
+        '    expect(true).toBe(true);',
+        '  });',
+        '});',
+      ].join('\n'),
+    );
+
+    const result = runCli(['--files', file], { writeStdout: false });
+    expect(result.exitCode).toBe(1);
+    expect(result.outputText).toContain('tautology');
+    expect(result.outputText).toContain("  2 |   it('tautological check', () => {");
+    expect(result.outputText).toContain('> 3 |     expect(true).toBe(true);');
+    expect(result.outputText).toContain('    |     ^');
+    expect(result.outputText).toContain('  4 |   });');
+  });
+
+  it('enforces P1-only gate with --quiet when only P2/P3 findings exist', () => {
+    const file = write(
+      'warnings-only.test.ts',
+      [
+        "describe('warnings', () => {",
+        "  it.skip('skipped', () => { expect(1).toBe(2); });",
+        "  it('conditional', () => { if (ready) { expect(ready).toBe(true); } });",
+        '});',
+      ].join('\n'),
+    );
+
+    const noisy = runCli(['--files', file], { writeStdout: false });
+    expect(noisy.exitCode).toBe(0);
+    expect(noisy.outputText).toContain('skipped-test');
+    expect(noisy.outputText).toContain('conditional-assertion');
+
+    const quietText = runCli(['--files', file, '--quiet', '--fail-on', 'p2'], {
+      writeStdout: false,
+    });
+    expect(quietText.exitCode).toBe(0);
+    expect(quietText.outputText).toBe('No findings in 1 file(s).\n');
+
+    const quietJson = runCli(['--files', file, '--quiet', '--format', 'json'], {
+      writeStdout: false,
+    });
+    expect(quietJson.exitCode).toBe(0);
+    const parsed = JSON.parse(quietJson.outputText) as {
+      summary: { totalFindings: number; p1: number; p2: number; p3: number };
+      findings: unknown[];
+    };
+    expect(parsed.summary).toEqual({ filesAnalyzed: 1, totalFindings: 0, p1: 0, p2: 0, p3: 0 });
+    expect(parsed.findings).toEqual([]);
+  });
+
+  it('filters out P2/P3 findings while still failing on P1 when --quiet is active', () => {
+    const file = write(
+      'mixed.test.ts',
+      [
+        "describe('mixed', () => {",
+        "  it.skip('skipped', () => { expect(1).toBe(2); });",
+        "  it('empty', () => {});",
+        '});',
+      ].join('\n'),
+    );
+
+    const result = runCli(['--files', file, '--quiet'], { writeStdout: false });
+    expect(result.exitCode).toBe(1);
+    expect(result.outputText).toContain('no-assertion');
+    expect(result.outputText).not.toContain('skipped-test');
+    expect(result.outputText).toContain('1 finding(s): 1 P1, 0 P2, 0 P3');
+  });
+
+  it('inspects all registered rules via --list-rules in CLI', () => {
+    const res = runCli(['--list-rules', '--format', 'json'], { writeStdout: false });
+    expect(res.exitCode).toBe(0);
+    const payload = JSON.parse(res.outputText) as {
+      totalRules: number;
+      rules: { id: string; severity: string }[];
+    };
+    expect(payload.totalRules).toBe(RULE_CATALOG.length);
+    expect(payload.rules.some((r) => r.id === 'shared-mutable-test-state')).toBe(true);
   });
 });

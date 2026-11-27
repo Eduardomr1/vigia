@@ -1,5 +1,17 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { parseArgs, resolveFailOn, runCli, shouldFail } from './cli';
-import { countBySeverity, renderExecutiveTable, renderJson, renderReport } from './report';
+import {
+  countBySeverity,
+  renderCodeframeSnippet,
+  renderExecutiveTable,
+  renderJson,
+  renderReport,
+  renderRuleCatalog,
+  renderTerminalReport,
+} from './report';
+import { RULE_CATALOG } from './rules';
 import type { Finding } from './types';
 
 function finding(overrides: Partial<Finding> = {}): Finding {
@@ -189,5 +201,152 @@ describe('CLI formatting and options', () => {
     // Under P3 threshold (fails on any finding)
     expect(shouldFail([p3Finding], 'P3')).toBe(true);
     expect(shouldFail([], 'P3')).toBe(false);
+  });
+
+  it('parses --list-rules, --quiet, and -q flags without swallowing paths', () => {
+    expect(parseArgs([])).toMatchObject({ listRules: false, quiet: false, root: '.' });
+    expect(parseArgs(['--list-rules'])).toMatchObject({ listRules: true, quiet: false });
+    expect(parseArgs(['--quiet', 'tests'])).toMatchObject({ quiet: true, root: 'tests' });
+    expect(parseArgs(['-q', '--files', 'a.test.ts'])).toMatchObject({
+      quiet: true,
+      files: ['a.test.ts'],
+    });
+  });
+
+  it('lists all RULE_CATALOG entries as formatted table or JSON via --list-rules', () => {
+    const tableRun = runCli(['--list-rules'], { writeStdout: false });
+    expect(tableRun.exitCode).toBe(0);
+    expect(tableRun.outputText).toContain(`Vigía AST Rule Catalog (${RULE_CATALOG.length} rules)`);
+
+    expect.hasAssertions();
+    for (const entry of RULE_CATALOG) {
+      expect(tableRun.outputText).toContain(entry.id);
+    }
+
+    const jsonRun = runCli(['--list-rules', '--format', 'json'], { writeStdout: false });
+    expect(jsonRun.exitCode).toBe(0);
+    const parsed = JSON.parse(jsonRun.outputText) as {
+      totalRules: number;
+      rules: { id: string; severity: string; description: string }[];
+    };
+    expect(parsed.totalRules).toBe(RULE_CATALOG.length);
+    expect(parsed.rules).toHaveLength(RULE_CATALOG.length);
+    expect(parsed.rules.map((r) => r.id)).toEqual(RULE_CATALOG.map((e) => e.id));
+  });
+
+  it('writes --list-rules markdown output to file via -o', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vigia-rules-'));
+    try {
+      const outPath = path.join(tmpDir, 'rules.md');
+      const result = runCli(['--list-rules', '--format', 'markdown', '-o', outPath], {
+        writeStdout: false,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.outputFile).toBe(outPath);
+      const written = fs.readFileSync(outPath, 'utf8');
+      expect(written).toContain('| Rule ID | Severity | Description |');
+      expect(written).toContain('`no-assertion`');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('renderCodeframeSnippet', () => {
+  const sampleSource = [
+    "describe('math', () => {",
+    "  it('checks equality', () => {",
+    '    expect(true).toBe(true);',
+    '  });',
+    '});',
+  ].join('\n');
+
+  it('renders 1-based +/- 1 line context with > marker and aligned ^ caret', () => {
+    const snippet = renderCodeframeSnippet(sampleSource, 3, 5);
+    expect(snippet).toBe(
+      [
+        "  2 |   it('checks equality', () => {",
+        '> 3 |     expect(true).toBe(true);',
+        '    |     ^',
+        '  4 |   });',
+      ].join('\n'),
+    );
+  });
+
+  it('handles file boundaries, trailing newline, tabs, and custom contextLines', () => {
+    const firstLine = renderCodeframeSnippet(`${sampleSource}\n`, 1, 1);
+    expect(firstLine).toBe(
+      [
+        "> 1 | describe('math', () => {",
+        '    | ^',
+        "  2 |   it('checks equality', () => {",
+      ].join('\n'),
+    );
+
+    const lastLine = renderCodeframeSnippet(`${sampleSource}\n`, 5, 1);
+    expect(lastLine).toBe(['  4 |   });', '> 5 | });', '    | ^'].join('\n'));
+
+    const tight = renderCodeframeSnippet('\tconst x = 1;', 1, 2, { contextLines: 0 });
+    expect(tight).toBe(['> 1 | \tconst x = 1;', '    | \t^'].join('\n'));
+  });
+
+  it('pads multi-digit line numbers and returns empty string for invalid inputs', () => {
+    const tenLines = Array.from({ length: 11 }, (_, idx) => `const line${idx + 1} = ${idx + 1};`).join('\n');
+    const snippet = renderCodeframeSnippet(tenLines, 10, 7);
+    expect(snippet).toContain('   9 | const line9 = 9;');
+    expect(snippet).toContain('> 10 | const line10 = 10;');
+    expect(snippet).toContain('     |       ^');
+    expect(snippet).toContain('  11 | const line11 = 11;');
+
+    expect(renderCodeframeSnippet('', 1, 1)).toBe('');
+    expect(renderCodeframeSnippet(sampleSource, 0, 1)).toBe('');
+    expect(renderCodeframeSnippet(sampleSource, 99, 1)).toBe('');
+  });
+});
+
+describe('renderTerminalReport', () => {
+  it('renders empty state cleanly', () => {
+    expect(renderTerminalReport({ findings: [], filesAnalyzed: 2 })).toBe(
+      'No findings in 2 file(s).\n',
+    );
+  });
+
+  it('embeds codeframe snippets when source text is available and omits gracefully otherwise', () => {
+    const f1 = finding({ file: 'a.test.ts', line: 2, column: 3, rule: 'no-assertion' });
+    const f2 = finding({ file: 'missing.test.ts', line: 5, column: 1, severity: 'P2' });
+    const sources = new Map<string, string>([
+      ['a.test.ts', "describe('a', () => {\n  it('x', () => {});\n});"],
+    ]);
+
+    const output = renderTerminalReport({ findings: [f1, f2], filesAnalyzed: 2 }, sources);
+    expect(output).toContain('a.test.ts:2:3  P1  no-assertion');
+    expect(output).toContain("> 2 |   it('x', () => {});");
+    expect(output).toContain('    |   ^');
+    expect(output).toContain('missing.test.ts:5:1  P2  no-assertion');
+    expect(output).toContain('2 finding(s): 1 P1, 1 P2, 0 P3');
+
+    const withoutSources = renderTerminalReport({ findings: [f2], filesAnalyzed: 1 });
+    expect(withoutSources).toBe(
+      'missing.test.ts:5:1  P2  no-assertion  Test "x" contains no assertion.\n\n1 finding(s): 0 P1, 1 P2, 0 P3\n',
+    );
+  });
+});
+
+describe('renderRuleCatalog', () => {
+  it('supports text, json, and markdown formats for all RULE_CATALOG entries', () => {
+    const text = renderRuleCatalog(RULE_CATALOG, 'text');
+    expect(text).toContain('Rule ID');
+    expect(text).toContain('Severity');
+    expect(text).toContain('no-assertion');
+
+    const json = JSON.parse(renderRuleCatalog(RULE_CATALOG, 'json')) as {
+      totalRules: number;
+      rules: { id: string }[];
+    };
+    expect(json.totalRules).toBe(RULE_CATALOG.length);
+
+    const md = renderRuleCatalog(RULE_CATALOG, 'markdown');
+    expect(md).toContain(`## Vigía AST Rule Catalog (${RULE_CATALOG.length} rules)`);
+    expect(md).toContain('| `no-assertion` | **P1** |');
   });
 });
