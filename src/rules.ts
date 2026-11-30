@@ -3433,6 +3433,8 @@ export const RULE_CATALOG: readonly RuleDescriptor[] = [
   { id: 'async-callback-in-sync-iterator', severity: 'P1', rule: asyncCallbackInSyncIterator },
   { id: 'non-deterministic-test-input', severity: 'P2', rule: nonDeterministicTestInput },
   { id: 'shared-mutable-test-state', severity: 'P2', rule: sharedMutableTestState },
+  { id: 'async-test-with-done-callback', severity: 'P1', rule: asyncTestWithDoneCallback },
+  { id: 'weak-mock-call-assertion', severity: 'P2', rule: weakMockCallAssertion },
 ];
 
 export function getRuleById(id: string): Rule | undefined {

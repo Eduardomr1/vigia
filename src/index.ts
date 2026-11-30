@@ -50,6 +50,7 @@ export {
   RULE_CATALOG,
   assertionInCatch,
   asyncCallbackInSyncIterator,
+  asyncTestWithDoneCallback,
   conditionalAssertion,
   duplicateTestTitle,
   expectWithoutMatcher,
@@ -71,6 +72,7 @@ export {
   uninvokedMatcher,
   unreturnedPromiseAssertion,
   vacuousAssertion,
+  weakMockCallAssertion,
 } from './rules';
 export type { Rule, RuleContext, RuleDescriptor } from './rules';
 export type { AnalysisResult, BaselineSummary, Finding, Severity } from './types';
