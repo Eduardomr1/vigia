@@ -3256,6 +3256,155 @@ export const asyncTestWithDoneCallback: Rule = (context) => {
   return findings;
 };
 
+const WEAK_MOCK_MATCHERS = new Set(['toHaveBeenCalled', 'toBeCalled']);
+
+const STRONG_MOCK_MATCHERS = new Set([
+  'toHaveBeenCalledWith',
+  'toBeCalledWith',
+  'toHaveBeenCalledTimes',
+  'toBeCalledTimes',
+  'toHaveBeenLastCalledWith',
+  'lastCalledWith',
+  'toHaveBeenNthCalledWith',
+  'nthCalledWith',
+  'toHaveBeenCalledExactlyOnceWith',
+  'toHaveBeenCalledOnce',
+]);
+
+function unwrapTypeAndParens(expr: ts.Expression): ts.Expression {
+  let current = expr;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isTypeAssertionExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function normalizeTargetKey(expr: ts.Expression, source: ts.SourceFile): string {
+  return unwrapTypeAndParens(expr).getText(source).replace(/\s+/g, ' ').trim();
+}
+
+function extractMockCallsBaseTarget(
+  subject: ts.Expression,
+  source: ts.SourceFile,
+): string | null {
+  let current = unwrapTypeAndParens(subject);
+  while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
+    if (ts.isPropertyAccessExpression(current)) {
+      const prop = current.name.text;
+      if (
+        (prop === 'calls' || prop === 'lastCall') &&
+        ts.isPropertyAccessExpression(current.expression) &&
+        current.expression.name.text === 'mock'
+      ) {
+        return normalizeTargetKey(current.expression.expression, source);
+      }
+    }
+    current = unwrapTypeAndParens(current.expression);
+  }
+  return null;
+}
+
+interface ParsedMockExpectCall {
+  readonly subject: ts.Expression;
+  readonly matcher: string;
+  readonly hasNot: boolean;
+}
+
+function parseMockExpectCall(node: ts.CallExpression): ParsedMockExpectCall | null {
+  if (!ts.isPropertyAccessExpression(node.expression)) return null;
+
+  const matcher = node.expression.name.text;
+  let hasNot = false;
+  let current: ts.Expression = node.expression.expression;
+
+  while (ts.isPropertyAccessExpression(current)) {
+    const modifier = current.name.text;
+    if (modifier === 'not') {
+      hasNot = true;
+    } else if (modifier !== 'resolves' && modifier !== 'rejects') {
+      return null;
+    }
+    current = current.expression;
+  }
+
+  if (!ts.isCallExpression(current) || calleeName(current.expression) !== 'expect') {
+    return null;
+  }
+
+  const subject = current.arguments[0];
+  if (!subject) return null;
+
+  return { subject, matcher, hasNot };
+}
+
+/**
+ * Flags spy/mock assertions that only verify invocation via `.toHaveBeenCalled()`
+ * or `.toBeCalled()` without asserting arguments (`.toHaveBeenCalledWith(...)`)
+ * or call frequency (`.toHaveBeenCalledTimes(...)`) anywhere for that spy in
+ * the test.
+ */
+export const weakMockCallAssertion: Rule = (context) => {
+  const findings: Finding[] = [];
+
+  walk(context.source, (node) => {
+    if (!isTestCall(node) || isCurriedCallPrefix(node)) return;
+    const body = bodyOf(node);
+    if (!body) return;
+
+    const weakCalls: { call: ts.CallExpression; targetKey: string; matcher: string }[] = [];
+    const strongTargets = new Set<string>();
+
+    function visitBody(inner: ts.Node): void {
+      if (inner !== body && isTestCall(inner)) return;
+
+      if (ts.isCallExpression(inner)) {
+        const parsed = parseMockExpectCall(inner);
+        if (parsed) {
+          const targetKey = normalizeTargetKey(parsed.subject, context.source);
+          if (WEAK_MOCK_MATCHERS.has(parsed.matcher)) {
+            if (!parsed.hasNot) {
+              weakCalls.push({ call: inner, targetKey, matcher: parsed.matcher });
+            }
+          } else if (STRONG_MOCK_MATCHERS.has(parsed.matcher)) {
+            strongTargets.add(targetKey);
+          } else {
+            const mockCallsBase = extractMockCallsBaseTarget(parsed.subject, context.source);
+            if (mockCallsBase !== null) {
+              strongTargets.add(mockCallsBase);
+            }
+          }
+        }
+      }
+
+      inner.forEachChild(visitBody);
+    }
+
+    visitBody(body);
+
+    for (const weak of weakCalls) {
+      if (strongTargets.has(weak.targetKey)) continue;
+
+      findings.push(
+        finding(
+          context,
+          weak.call,
+          'weak-mock-call-assertion',
+          'P2',
+          `Weak mock assertion: expect(${weak.targetKey}).${weak.matcher}() only checks that the spy was called, not its arguments or call count.`,
+          `Add .toHaveBeenCalledWith(...) or .toHaveBeenCalledTimes(...) for "${weak.targetKey}" so wrong arguments or excess calls fail the test.`,
+        ),
+      );
+    }
+  });
+
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
