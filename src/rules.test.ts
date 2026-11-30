@@ -25,6 +25,7 @@ import {
   uninvokedMatcher,
   unreturnedPromiseAssertion,
   vacuousAssertion,
+  weakMockCallAssertion,
 } from './rules';
 
 function findings(code: string, rule: Parameters<typeof analyzeSource>[2]) {
@@ -3277,13 +3278,117 @@ describe('asyncTestWithDoneCallback', () => {
   });
 });
 
+describe('weakMockCallAssertion', () => {
+  describe('positive cases', () => {
+    it('flags .toHaveBeenCalled() and .toBeCalled() when no argument or count assertion exists for that spy', () => {
+      const result = findings(
+        `it('sends notification', () => {
+           const sendSpy = jest.fn();
+           notifyUser(sendSpy);
+           expect(sendSpy).toHaveBeenCalled();
+         });
+
+         test('writes audit log with alias and member spy', () => {
+           const auditMock = vi.fn();
+           runTask();
+           expect(auditMock).toBeCalled();
+           expect(mailer.send).toHaveBeenCalled();
+           expect.soft(metrics.track).toHaveBeenCalled();
+         });`,
+        [weakMockCallAssertion],
+      );
+
+      expect(result).toHaveLength(4);
+      expect(result[0]?.rule).toBe('weak-mock-call-assertion');
+      expect(result[0]?.severity).toBe('P2');
+      expect(result[0]?.message).toContain('expect(sendSpy).toHaveBeenCalled()');
+      expect(result[0]?.hint).toContain('.toHaveBeenCalledWith(...)');
+      expect(result[1]?.message).toContain('expect(auditMock).toBeCalled()');
+      expect(result[2]?.message).toContain('expect(mailer.send).toHaveBeenCalled()');
+      expect(result[3]?.message).toContain('expect(metrics.track).toHaveBeenCalled()');
+    });
+
+    it('flags a weak spy assertion even when another spy or sibling test uses stronger assertions', () => {
+      const result = findings(
+        `describe('mixed spies', () => {
+           it('strong test does not mask sibling', () => {
+             expect(primarySpy).toHaveBeenCalledWith('ok');
+           });
+
+           it('only checks primarySpy weakly while checking secondarySpy strongly', () => {
+             expect(primarySpy).toHaveBeenCalled();
+             expect(secondarySpy).toHaveBeenCalledWith(42);
+           });
+         });`,
+        [weakMockCallAssertion],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.message).toContain('expect(primarySpy).toHaveBeenCalled()');
+    });
+  });
+
+  describe('safe patterns (no false positives)', () => {
+    it('accepts .toHaveBeenCalled() / .toBeCalled() when paired with arg or call-count assertions in the same test', () => {
+      expect(
+        findings(
+          `it('verifies call arguments and counts', () => {
+             expect(spyA).toHaveBeenCalled();
+             expect(spyA).toHaveBeenCalledWith('user-1', { admin: true });
+
+             expect(spyB).toBeCalled();
+             expect(spyB).toHaveBeenCalledTimes(2);
+
+             expect(spyC).toHaveBeenCalled();
+             expect(spyC).toBeCalledTimes(1);
+
+             expect(spyD).toHaveBeenCalled();
+             expect(spyD).toHaveBeenLastCalledWith('final');
+
+             expect(spyE).toHaveBeenCalled();
+             expect(spyE).toHaveBeenNthCalledWith(1, 'first');
+
+             expect(spyF).toHaveBeenCalled();
+             expect(spyF).toHaveBeenCalledOnce();
+
+             expect(spyG).toHaveBeenCalled();
+             expect(spyG).toHaveBeenCalledExactlyOnceWith('exact');
+           });`,
+          [weakMockCallAssertion],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts negated call assertions, direct mock.calls inspection, and standalone strong assertions', () => {
+      expect(
+        findings(
+          `it('checks non-invocation and direct mock.calls', () => {
+             expect(unusedSpy).not.toHaveBeenCalled();
+             expect(disabledMock).not.toBeCalled();
+
+             expect(batchSpy).toHaveBeenCalled();
+             expect(batchSpy.mock.calls).toHaveLength(2);
+
+             expect(lastSpy).toHaveBeenCalled();
+             expect(lastSpy.mock.lastCall).toEqual(['done']);
+
+             expect(directSpy).toHaveBeenCalledWith('payload');
+             expect(countedSpy).toHaveBeenCalledTimes(3);
+           });`,
+          [weakMockCallAssertion],
+        ),
+      ).toEqual([]);
+    });
+  });
+});
+
 describe('RULE_CATALOG & getRuleById', () => {
-  it('registers all 21 AST rules with unique IDs aligned with rules array', () => {
-    expect(RULE_CATALOG).toHaveLength(21);
-    expect(rules).toHaveLength(21);
+  it('registers all 23 AST rules with unique IDs aligned with rules array', () => {
+    expect(RULE_CATALOG).toHaveLength(23);
+    expect(rules).toHaveLength(23);
 
     const ids = RULE_CATALOG.map((entry) => entry.id);
-    expect(new Set(ids).size).toBe(21);
+    expect(new Set(ids).size).toBe(23);
     expect(RULE_CATALOG.map((entry) => entry.rule)).toEqual(rules);
   });
 
@@ -3292,6 +3397,8 @@ describe('RULE_CATALOG & getRuleById', () => {
     expect(getRuleById('async-callback-in-sync-iterator')).toBe(asyncCallbackInSyncIterator);
     expect(getRuleById('non-deterministic-test-input')).toBe(nonDeterministicTestInput);
     expect(getRuleById('shared-mutable-test-state')).toBe(sharedMutableTestState);
+    expect(getRuleById('async-test-with-done-callback')).toBe(asyncTestWithDoneCallback);
+    expect(getRuleById('weak-mock-call-assertion')).toBe(weakMockCallAssertion);
     expect(getRuleById('no-assertion')).toBe(noAssertion);
     expect(getRuleById('non-existent-rule')).toBeUndefined();
   });
