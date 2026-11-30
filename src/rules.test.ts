@@ -3,6 +3,7 @@ import {
   RULE_CATALOG,
   assertionInCatch,
   asyncCallbackInSyncIterator,
+  asyncTestWithDoneCallback,
   conditionalAssertion,
   duplicateTestTitle,
   expectWithoutMatcher,
@@ -3156,6 +3157,120 @@ describe('sharedMutableTestState', () => {
              }
            });`,
           [sharedMutableTestState],
+        ),
+      ).toEqual([]);
+    });
+  });
+});
+
+describe('asyncTestWithDoneCallback', () => {
+  describe('positive cases', () => {
+    it('flags async it/test arrow and function callbacks declaring done, cb, or callback parameters', () => {
+      const result = findings(
+        `it('resolves order', async (done) => {
+           const order = await createOrder();
+           expect(order.id).toBeDefined();
+           done();
+         });
+
+         test('saves profile', async (cb) => {
+           await saveProfile();
+           expect(saved).toBe(true);
+           cb();
+         });
+
+         it('classic function test', async function (callback) {
+           await runJob();
+           expect(true).toBe(true);
+           callback();
+         });`,
+        [asyncTestWithDoneCallback],
+      );
+
+      expect(result).toHaveLength(3);
+      expect(result[0]?.rule).toBe('async-test-with-done-callback');
+      expect(result[0]?.severity).toBe('P1');
+      expect(result[0]?.message).toContain('"done"');
+      expect(result[0]?.hint).toContain('"done"');
+      expect(result[1]?.message).toContain('"cb"');
+      expect(result[2]?.message).toContain('"callback"');
+    });
+
+    it('flags chained test modifiers and parameterized it.each when explicit done/cb is declared', () => {
+      const result = findings(
+        `test.concurrent('concurrent race', async (done) => {
+           await work();
+           done();
+         });
+
+         it.each([1, 2])('item %i', async (item, done) => {
+           await processItem(item);
+           expect(item).toBeGreaterThan(0);
+           done();
+         });`,
+        [asyncTestWithDoneCallback],
+      );
+
+      expect(result).toHaveLength(2);
+      expect(result[0]?.rule).toBe('async-test-with-done-callback');
+      expect(result[1]?.message).toContain('"done"');
+    });
+  });
+
+  describe('safe patterns (no false positives)', () => {
+    it('accepts synchronous done callbacks and parameterless async tests', () => {
+      expect(
+        findings(
+          `it('sync callback test', (done) => {
+             onComplete(() => {
+               expect(true).toBe(true);
+               done();
+             });
+           });
+
+           test('pure async test', async () => {
+             await expect(fetchData()).resolves.toBe('ok');
+           });`,
+          [asyncTestWithDoneCallback],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts Playwright destructured fixtures, parameterized each/for data args, this types, rest params, and node:test context', () => {
+      expect(
+        findings(
+          `import test from 'node:test';
+
+           test('playwright page fixture', async ({ page }) => {
+             await expect(page.locator('#app')).toBeVisible();
+           });
+
+           it.each([
+             [1, 2],
+             [3, 4],
+           ])('adds %i + %i', async (a, b) => {
+             expect(await addAsync(a, b)).toBe(a + b);
+           });
+
+           test.for([10, 20])('processes %i', async (value) => {
+             expect(await checkAsync(value)).toBe(true);
+           });
+
+           it.each\`
+             a    | b
+             \${1} | \${2}
+           \`('table add $a + $b', async ({ a, b }) => {
+             expect(await addAsync(a, b)).toBe(a + b);
+           });
+
+           test('node test context', async (t) => {
+             await expect(runCheck()).resolves.toBe(true);
+           });
+
+           it('mocha this context and rest args', async function (this: unknown, ...args: unknown[]) {
+             expect(args).toBeDefined();
+           });`,
+          [asyncTestWithDoneCallback],
         ),
       ).toEqual([]);
     });
