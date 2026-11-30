@@ -3178,6 +3178,84 @@ export const sharedMutableTestState: Rule = (context) => {
   return findings;
 };
 
+const DONE_CALLBACK_NAMES = new Set(['done', 'cb', 'callback', 'finish', 'end']);
+
+function hasParameterizedTestModifier(expression: ts.Expression): boolean {
+  if (ts.isPropertyAccessExpression(expression)) {
+    const name = expression.name.text;
+    if (name === 'each' || name === 'for') return true;
+    return hasParameterizedTestModifier(expression.expression);
+  }
+  if (ts.isCallExpression(expression)) {
+    return hasParameterizedTestModifier(expression.expression);
+  }
+  if (ts.isTaggedTemplateExpression(expression)) {
+    return hasParameterizedTestModifier(expression.tag);
+  }
+  return false;
+}
+
+function usesTestContextFramework(source: ts.SourceFile): boolean {
+  return source.statements.some(
+    (statement) =>
+      ts.isImportDeclaration(statement) &&
+      ts.isStringLiteralLike(statement.moduleSpecifier) &&
+      (statement.moduleSpecifier.text === 'node:test' || statement.moduleSpecifier.text === 'ava'),
+  );
+}
+
+/**
+ * Flags `it`/`test` blocks declaring an `async` modifier alongside a callback
+ * parameter (`done`, `cb`, etc.).
+ *
+ * Combining `async` with a completion callback hangs Jest/Vitest/Mocha or
+ * triggers double-resolution race errors.
+ */
+export const asyncTestWithDoneCallback: Rule = (context) => {
+  const findings: Finding[] = [];
+  const hasContextFramework = usesTestContextFramework(context.source);
+
+  walk(context.source, (node) => {
+    if (!isTestCall(node) || isCurriedCallPrefix(node)) return;
+    const callback = testCallbackOf(node);
+    if (!callback) return;
+
+    const isAsync = Boolean(
+      callback.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword),
+    );
+    if (!isAsync || callback.parameters.length === 0) return;
+
+    const isParameterized = hasParameterizedTestModifier(node.expression);
+
+    for (const param of callback.parameters) {
+      if (param.dotDotDotToken) continue;
+      if (!ts.isIdentifier(param.name)) continue;
+
+      const paramName = param.name.text;
+      if (paramName === 'this') continue;
+
+      const isExplicitDoneName = DONE_CALLBACK_NAMES.has(paramName.toLowerCase());
+      if ((isParameterized || hasContextFramework) && !isExplicitDoneName) {
+        continue;
+      }
+
+      findings.push(
+        finding(
+          context,
+          callback,
+          'async-test-with-done-callback',
+          'P1',
+          `Test "${titleOf(node)}" combines async with a "${paramName}" callback parameter, which causes Jest/Vitest/Mocha hangs or double-resolution errors.`,
+          `Remove the "${paramName}" parameter and await/return the Promise, or drop the "async" modifier if using callback completion.`,
+        ),
+      );
+      break;
+    }
+  });
+
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
