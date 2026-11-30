@@ -186,6 +186,37 @@ describe('analyzeFiles', () => {
     expect(filtered.findings[0]?.rule).toBe('shared-mutable-test-state');
   });
 
+  it('detects async-test-with-done-callback and weak-mock-call-assertion in multi-file fixture analysis', () => {
+    const a = write(
+      'async-done.test.ts',
+      `it('hangs runner', async (done) => {
+         await processOrder();
+         expect(orderReady).toBe(true);
+         done();
+       });`,
+    );
+    const b = write(
+      'weak-mock.test.ts',
+      `it('checks call without args', () => {
+         const notifySpy = jest.fn();
+         notify(notifySpy);
+         expect(notifySpy).toHaveBeenCalled();
+       });`,
+    );
+
+    const result = analyzeFiles([a, b]);
+    expect(result.filesAnalyzed).toBe(2);
+    expect(result.findings).toHaveLength(2);
+    expect(result.findings.some((f) => f.rule === 'async-test-with-done-callback')).toBe(true);
+    expect(result.findings.some((f) => f.rule === 'weak-mock-call-assertion')).toBe(true);
+
+    const weakRule = getRuleById('weak-mock-call-assertion');
+    expect(weakRule).toBeDefined();
+    const filtered = analyzeFiles([a, b], { rules: weakRule ? [weakRule] : [] });
+    expect(filtered.findings).toHaveLength(1);
+    expect(filtered.findings[0]?.rule).toBe('weak-mock-call-assertion');
+  });
+
   it('applies specific rules when given', () => {
     const a = write('a.test.ts', `it.skip('omitida', () => { expect(1).toBe(2); });`);
     expect(analyzeFiles([a], { rules: [] }).findings).toEqual([]);

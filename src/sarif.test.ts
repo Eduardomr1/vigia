@@ -601,6 +601,50 @@ describe('CLI --format sarif and output options (-o, --output)', () => {
       }
     });
 
+    it('serializes async-test-with-done-callback and weak-mock-call-assertion with v1.11.0 CLI SARIF output', () => {
+      const fixtureFile = path.join(tmpDir, 'callback-mock-defects.test.ts');
+      fs.writeFileSync(
+        fixtureFile,
+        `describe('v1.11.0 rules', () => {
+          it('mixes async and done callback', async (done) => {
+            await executeStep();
+            expect(completed).toBe(true);
+            done();
+          });
+          it('uses weak mock call assertion', () => {
+            const spy = jest.fn();
+            triggerAction(spy);
+            expect(spy).toHaveBeenCalled();
+          });
+        });`,
+        'utf8',
+      );
+
+      const cliResult = runCli(['--files', fixtureFile, '--format', 'sarif'], {
+        writeStdout: false,
+      });
+      expect(cliResult.exitCode).toBe(1);
+
+      const parsed = JSON.parse(cliResult.outputText) as SarifLog;
+      expect(parsed.runs[0]?.tool.driver.version).toBe('1.11.0');
+      expect(validateSarifCompliance(parsed).valid).toBe(true);
+
+      const driverRules = parsed.runs[0]?.tool.driver.rules ?? [];
+      expect(driverRules.some((r) => r.id === 'async-test-with-done-callback')).toBe(true);
+      expect(driverRules.some((r) => r.id === 'weak-mock-call-assertion')).toBe(true);
+      expect(
+        driverRules.find((r) => r.id === 'async-test-with-done-callback')?.defaultConfiguration.level,
+      ).toBe('error');
+      expect(
+        driverRules.find((r) => r.id === 'weak-mock-call-assertion')?.defaultConfiguration.level,
+      ).toBe('warning');
+
+      expect.hasAssertions();
+      for (const rule of driverRules) {
+        expect(rule.shortDescription.text).not.toContain('Test quality rule:');
+      }
+    });
+
     it('provides dedicated SARIF descriptions for every rule in RULE_CATALOG', () => {
       const catalogResult: AnalysisResult = {
         filesAnalyzed: RULE_CATALOG.length,

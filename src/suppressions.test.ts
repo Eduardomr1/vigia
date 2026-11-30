@@ -208,4 +208,28 @@ describe('applySuppressions', () => {
     expect(findings.filter((f) => f.rule === 'shared-mutable-test-state')).toHaveLength(0);
     expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
   });
+
+  it('suppresses async-test-with-done-callback and weak-mock-call-assertion with valid justification', () => {
+    const code = `
+      describe('suppressed v1.11.0 rules', () => {
+        // vigia-ignore-next-line async-test-with-done-callback -- legacy bridge under migration
+        it('bridges async setup and done callback', async (done) => {
+          await setupBridge();
+          expect(ready).toBe(true);
+          done();
+        });
+
+        it('checks presence only on legacy hook spy', () => {
+          const spy = jest.fn();
+          triggerLegacyHook(spy);
+          // vigia-ignore-next-line weak-mock-call-assertion -- payload shape is unverified in legacy smoke test
+          expect(spy).toHaveBeenCalled();
+        });
+      });
+    `;
+    const findings = analyzeSource('test.spec.ts', code);
+    expect(findings.filter((f) => f.rule === 'async-test-with-done-callback')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'weak-mock-call-assertion')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
+  });
 });
