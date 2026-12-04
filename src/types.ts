@@ -18,7 +18,14 @@ export interface Finding {
   readonly hint: string;
 }
 
+export interface BaselineSummary {
+  readonly baselineTotal: number;
+  readonly suppressedCount: number;
+  readonly resolvedCount: number;
+}
+
 export interface AnalysisResult {
   readonly findings: Finding[];
   readonly filesAnalyzed: number;
+  readonly baseline?: BaselineSummary;
 }
