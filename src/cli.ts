@@ -12,6 +12,13 @@
  *   vigia --fail-on p2         fails on P1 or P2 findings (default: p1)
  *   vigia --quiet              P1-only gate: suppresses P2/P3 findings and exits 1 only on P1
  *   vigia --list-rules         lists all registered AST rules (text, markdown, or json)
+ *   vigia --config <file>      loads explicit .vigiarc.json / vigia.config.json
+ *   vigia --disable-rule <ids> disables comma-separated rule IDs
+ *   vigia --enable-rule <ids>  re-enables comma-separated rule IDs disabled in config
+ *   vigia --only-rules <ids>   runs only the specified comma-separated rule IDs
+ *   vigia --ignore <glob>      excludes matching test/flow files (repeatable)
+ *   vigia --baseline <file>    ratchet mode: ignores findings captured in baseline JSON
+ *   vigia --update-baseline    generates or refreshes the baseline JSON snapshot
  *
  * Exit code 1 when there's a P1 finding: that's what fails the CI job.
  */
@@ -19,6 +26,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { analyzeFiles, collectTestFiles } from './analyze';
+import { createBaseline, loadBaseline, saveBaseline, type VigiaBaseline } from './baseline';
+import { loadConfig, resolveRulePolicy } from './config';
 import {
   countBySeverity,
   renderJson,
@@ -41,6 +50,13 @@ export interface Args {
   readonly failOn?: FailOnSeverity;
   readonly listRules: boolean;
   readonly quiet: boolean;
+  readonly configPath?: string;
+  readonly disableRules: string[];
+  readonly enableRules: string[];
+  readonly onlyRules: string[];
+  readonly ignore: string[];
+  readonly baselinePath?: string;
+  readonly updateBaseline: boolean;
 }
 
 export interface CliRunResult {
@@ -67,6 +83,13 @@ export function shouldFail(findings: readonly Finding[], failOn: FailOnSeverity 
   return counts.P1 > 0;
 }
 
+function splitRuleList(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
 /**
  * Walked by position, not by value: `--src ./demo ./demo` repeats the same
  * text in two different roles, and filtering by value would have dropped
@@ -81,6 +104,13 @@ export function parseArgs(argv: readonly string[]): Args {
   let failOn: FailOnSeverity | undefined;
   let listRules = false;
   let quiet = false;
+  let configPath: string | undefined;
+  const disableRules: string[] = [];
+  const enableRules: string[] = [];
+  const onlyRules: string[] = [];
+  const ignore: string[] = [];
+  let baselinePath: string | undefined;
+  let updateBaseline = false;
   let collectingFiles = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -100,6 +130,120 @@ export function parseArgs(argv: readonly string[]): Args {
 
     if (arg === '--quiet' || arg === '-q') {
       quiet = true;
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg === '--update-baseline') {
+      updateBaseline = true;
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg === '--config') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        configPath = next;
+        i += 1;
+      }
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--config=')) {
+      configPath = arg.slice('--config='.length);
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg === '--disable-rule' || arg === '--disable') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        disableRules.push(...splitRuleList(next));
+        i += 1;
+      }
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--disable-rule=')) {
+      disableRules.push(...splitRuleList(arg.slice('--disable-rule='.length)));
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--disable=')) {
+      disableRules.push(...splitRuleList(arg.slice('--disable='.length)));
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg === '--enable-rule' || arg === '--enable') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        enableRules.push(...splitRuleList(next));
+        i += 1;
+      }
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--enable-rule=')) {
+      enableRules.push(...splitRuleList(arg.slice('--enable-rule='.length)));
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--enable=')) {
+      enableRules.push(...splitRuleList(arg.slice('--enable='.length)));
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg === '--only-rules') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        onlyRules.push(...splitRuleList(next));
+        i += 1;
+      }
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--only-rules=')) {
+      onlyRules.push(...splitRuleList(arg.slice('--only-rules='.length)));
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg === '--ignore') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        ignore.push(next);
+        i += 1;
+      }
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--ignore=')) {
+      ignore.push(arg.slice('--ignore='.length));
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg === '--baseline') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        baselinePath = next;
+        i += 1;
+      }
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--baseline=')) {
+      baselinePath = arg.slice('--baseline='.length);
       collectingFiles = false;
       continue;
     }
@@ -192,9 +336,16 @@ export function parseArgs(argv: readonly string[]): Args {
     root: root ?? '.',
     listRules,
     quiet,
+    disableRules,
+    enableRules,
+    onlyRules,
+    ignore,
+    updateBaseline,
     ...(sourceRoot ? { sourceRoot } : {}),
     ...(output ? { output } : {}),
     ...(failOn ? { failOn } : {}),
+    ...(configPath ? { configPath } : {}),
+    ...(baselinePath ? { baselinePath } : {}),
   };
 }
 
@@ -228,11 +379,34 @@ function emitCliOutput(
   }
 }
 
+function resolveFromConfigDir(target: string, configPath?: string): string {
+  if (path.isAbsolute(target) || !configPath) {
+    return target;
+  }
+  return path.resolve(path.dirname(configPath), target);
+}
+
 export function runCli(
   argv: readonly string[] = process.argv.slice(2),
   options?: { writeStdout?: boolean },
 ): CliRunResult {
-  const { files, format, root, sourceRoot, output, failOn, listRules, quiet } = parseArgs(argv);
+  const {
+    files,
+    format,
+    root,
+    sourceRoot,
+    output,
+    failOn,
+    listRules,
+    quiet,
+    configPath,
+    disableRules,
+    enableRules,
+    onlyRules,
+    ignore,
+    baselinePath,
+    updateBaseline,
+  } = parseArgs(argv);
   const normalizedFormat = format.toLowerCase();
   const writeStdout = options?.writeStdout ?? true;
 
@@ -246,12 +420,74 @@ export function runCli(
     };
   }
 
-  const targets = files.length > 0 ? files : collectTestFiles(root);
-  const rawResult = analyzeFiles(targets, sourceRoot ? { sourceRoot } : {});
-  const result: AnalysisResult = quiet
+  const discoveryRoot = root !== '.' ? root : process.cwd();
+  const loadedConfig = loadConfig({
+    ...(configPath ? { configPath } : {}),
+    cwd: discoveryRoot,
+  });
+  const cfg = loadedConfig.config;
+
+  const effectiveSourceRoot =
+    sourceRoot ?? (cfg.sourceRoot ? resolveFromConfigDir(cfg.sourceRoot, loadedConfig.configPath) : undefined);
+  const effectiveIgnore = [...(cfg.ignore ?? []), ...ignore];
+  const effectiveQuiet = quiet || (cfg.quiet ?? false);
+  const effectiveFailOn = effectiveQuiet ? 'P1' : (failOn ?? cfg.failOn ?? 'P1');
+  const baseDir = loadedConfig.configPath ? path.dirname(loadedConfig.configPath) : root;
+
+  const policy = resolveRulePolicy(cfg, { disableRules, enableRules, onlyRules });
+  if (writeStdout && policy.unknownRules.length > 0) {
+    process.stderr.write(`Warning: unknown rule ID(s): ${policy.unknownRules.join(', ')}\n`);
+  }
+
+  const targets = files.length > 0 ? files : collectTestFiles(root, effectiveIgnore);
+  const resolvedBaselinePath =
+    baselinePath ?? (cfg.baseline ? resolveFromConfigDir(cfg.baseline, loadedConfig.configPath) : undefined);
+
+  if (updateBaseline) {
+    const targetBaselinePath = resolvedBaselinePath ?? path.join(baseDir, '.vigia-baseline.json');
+    const rawForBaseline = analyzeFiles(targets, {
+      rules: policy.activeRules,
+      disabledRules: policy.disabledRules,
+      severityOverrides: policy.severityOverrides,
+      ignore: effectiveIgnore,
+      rootDir: baseDir,
+      ...(effectiveSourceRoot ? { sourceRoot: effectiveSourceRoot } : {}),
+    });
+    const sources = readFindingSources(rawForBaseline.findings);
+    const snapshot = createBaseline(rawForBaseline.findings, { baseDir, sources });
+    saveBaseline(targetBaselinePath, snapshot);
+
+    const outputText =
+      normalizedFormat === 'json'
+        ? `${JSON.stringify({ updated: targetBaselinePath, totalEntries: snapshot.entries.length }, null, 2)}\n`
+        : `Updated baseline at ${targetBaselinePath} with ${snapshot.entries.length} entry/entries.\n`;
+    emitCliOutput(outputText, output, writeStdout);
+    return {
+      exitCode: 0,
+      outputText,
+      ...(output ? { outputFile: output } : {}),
+    };
+  }
+
+  const baseline: VigiaBaseline | undefined = resolvedBaselinePath
+    ? loadBaseline(resolvedBaselinePath)
+    : undefined;
+
+  const rawResult = analyzeFiles(targets, {
+    rules: policy.activeRules,
+    disabledRules: policy.disabledRules,
+    severityOverrides: policy.severityOverrides,
+    ignore: effectiveIgnore,
+    rootDir: baseDir,
+    ...(effectiveSourceRoot ? { sourceRoot: effectiveSourceRoot } : {}),
+    ...(baseline ? { baseline } : {}),
+  });
+
+  const result: AnalysisResult = effectiveQuiet
     ? {
         filesAnalyzed: rawResult.filesAnalyzed,
         findings: rawResult.findings.filter((f) => f.severity === 'P1'),
+        ...(rawResult.baseline ? { baseline: rawResult.baseline } : {}),
       }
     : rawResult;
 
@@ -269,8 +505,7 @@ export function runCli(
 
   emitCliOutput(outputText, output, writeStdout);
 
-  const failThreshold = quiet ? 'P1' : (failOn ?? 'P1');
-  const exitCode = shouldFail(result.findings, failThreshold) ? 1 : 0;
+  const exitCode = shouldFail(result.findings, effectiveFailOn) ? 1 : 0;
   return {
     exitCode,
     outputText,

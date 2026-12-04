@@ -8,7 +8,7 @@
 
 import { RULE_CATALOG, type RuleDescriptor } from './rules';
 import { RULE_DESCRIPTIONS } from './sarif';
-import type { AnalysisResult, Finding, Severity } from './types';
+import type { AnalysisResult, BaselineSummary, Finding, Severity } from './types';
 
 const SEVERITY_ORDER: Record<Severity, number> = { P1: 0, P2: 1, P3: 2 };
 
@@ -75,8 +75,13 @@ export function renderTerminalReport(
   result: AnalysisResult,
   sources?: ReadonlyMap<string, string>,
 ): string {
+  const baselineSuffix = result.baseline
+    ? ` (${result.baseline.suppressedCount} baselined, ${result.baseline.resolvedCount} resolved)`
+    : '';
+
   if (result.findings.length === 0) {
-    return `No findings in ${result.filesAnalyzed} file(s).\n`;
+    const label = result.baseline ? 'No new findings' : 'No findings';
+    return `${label} in ${result.filesAnalyzed} file(s)${baselineSuffix}.\n`;
   }
 
   const counts = countBySeverity(result.findings);
@@ -91,7 +96,7 @@ export function renderTerminalReport(
 
   const hasSnippets = blocks.some((block) => block.includes('\n'));
   const separator = hasSnippets ? '\n\n' : '\n';
-  const summary = `${result.findings.length} finding(s): ${counts.P1} P1, ${counts.P2} P2, ${counts.P3} P3\n`;
+  const summary = `${result.findings.length} finding(s): ${counts.P1} P1, ${counts.P2} P2, ${counts.P3} P3${baselineSuffix}\n`;
   return `${blocks.join(separator)}\n\n${summary}`;
 }
 
@@ -168,10 +173,13 @@ export function renderExecutiveTable(findings: readonly Finding[]): string {
 }
 
 export function renderReport(result: AnalysisResult): string {
-  const { findings, filesAnalyzed } = result;
+  const { findings, filesAnalyzed, baseline } = result;
   const plural = filesAnalyzed === 1 ? 'file' : 'files';
 
   if (findings.length === 0) {
+    if (baseline) {
+      return `## Vigía\n\nNo new findings in ${filesAnalyzed} test ${plural} (${baseline.suppressedCount} baselined, ${baseline.resolvedCount} resolved).`;
+    }
     return `## Vigía\n\nNo findings in ${filesAnalyzed} test ${plural}.`;
   }
 
@@ -185,6 +193,12 @@ export function renderReport(result: AnalysisResult): string {
     '## Vigía',
     '',
     `${findings.length} ${findings.length === 1 ? 'finding' : 'findings'} in ${filesAnalyzed} ${plural}: ${summary}`,
+    ...(baseline
+      ? [
+          '',
+          `Baseline ratchet: **${baseline.suppressedCount}** baselined · **${baseline.resolvedCount}** resolved.`,
+        ]
+      : []),
     '',
     '### Executive Summary',
     '',
@@ -213,6 +227,7 @@ export interface JsonReport {
     readonly p1: number;
     readonly p2: number;
     readonly p3: number;
+    readonly baseline?: BaselineSummary;
   };
   readonly findings: readonly {
     readonly rule: string;
@@ -234,6 +249,7 @@ export function renderJson(result: AnalysisResult): string {
       p1: counts.P1,
       p2: counts.P2,
       p3: counts.P3,
+      ...(result.baseline ? { baseline: result.baseline } : {}),
     },
     findings: result.findings.map((f) => ({
       rule: f.rule,
