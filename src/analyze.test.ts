@@ -352,4 +352,114 @@ describe('CLI integration: codeframes, --list-rules, and --quiet', () => {
     expect(payload.totalRules).toBe(RULE_CATALOG.length);
     expect(payload.rules.some((r) => r.id === 'shared-mutable-test-state')).toBe(true);
   });
+
+  it('auto-discovers .vigiarc.json, applies ignore globs, rule overrides, and CLI rule flags', () => {
+    write(
+      '.vigiarc.json',
+      JSON.stringify({
+        ignore: ['**/fixtures/**'],
+        rules: {
+          'skipped-test': 'off',
+          'conditional-assertion': 'P1',
+        },
+      }),
+    );
+    write('fixtures/ignored.test.ts', `it('empty fixture', () => {});`);
+    write(
+      'unit.test.ts',
+      [
+        "describe('unit', () => {",
+        "  it.skip('intentionally skipped', () => { expect(1 + 1).toBe(2); });",
+        "  it('conditional check', () => { if (ok) { expect(ok).toBe(true); } });",
+        '});',
+      ].join('\n'),
+    );
+
+    const fromConfig = runCli([dir, '--format', 'json'], { writeStdout: false });
+    expect(fromConfig.exitCode).toBe(1);
+    const parsedConfig = JSON.parse(fromConfig.outputText) as {
+      summary: { filesAnalyzed: number; totalFindings: number; p1: number };
+      findings: { rule: string; severity: string }[];
+    };
+    expect(parsedConfig.summary.filesAnalyzed).toBe(1);
+    expect(parsedConfig.summary.totalFindings).toBe(1);
+    expect(parsedConfig.summary.p1).toBe(1);
+    expect(parsedConfig.findings[0]).toMatchObject({
+      rule: 'conditional-assertion',
+      severity: 'P1',
+    });
+
+    const reEnabled = runCli([dir, '--enable-rule', 'skipped-test', '--format', 'json'], {
+      writeStdout: false,
+    });
+    const parsedReEnabled = JSON.parse(reEnabled.outputText) as {
+      findings: { rule: string }[];
+    };
+    expect(parsedReEnabled.findings.some((f) => f.rule === 'skipped-test')).toBe(true);
+
+    const onlyOne = runCli([dir, '--only-rules', 'no-assertion', '--format', 'json'], {
+      writeStdout: false,
+    });
+    expect(onlyOne.exitCode).toBe(0);
+    const parsedOnly = JSON.parse(onlyOne.outputText) as { summary: { totalFindings: number } };
+    expect(parsedOnly.summary.totalFindings).toBe(0);
+  });
+
+  it('supports baseline ratchet workflow with --update-baseline and --baseline', () => {
+    const baselinePath = path.join(dir, '.vigia-baseline.json');
+    const testFile = write(
+      'legacy.test.ts',
+      [
+        "describe('legacy', () => {",
+        "  it('first empty', () => {});",
+        "  it('second empty', () => {});",
+        '});',
+      ].join('\n'),
+    );
+
+    const updateRes = runCli([dir, '--update-baseline', '--baseline', baselinePath], {
+      writeStdout: false,
+    });
+    expect(updateRes.exitCode).toBe(0);
+    expect(updateRes.outputText).toContain('with 2 entry/entries');
+    expect(fs.existsSync(baselinePath)).toBe(true);
+
+    const cleanRatchet = runCli([dir, '--baseline', baselinePath], { writeStdout: false });
+    expect(cleanRatchet.exitCode).toBe(0);
+    expect(cleanRatchet.outputText).toContain('No new findings in 1 file(s) (2 baselined, 0 resolved)');
+
+    // Fix one legacy test and introduce a brand new tautology defect
+    fs.writeFileSync(
+      testFile,
+      [
+        "describe('legacy', () => {",
+        "  it('first fixed', () => { expect(1 + 1).toBe(2); });",
+        "  it('second empty', () => {});",
+        "  it('brand new bug', () => { expect(true).toBe(true); });",
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const regressed = runCli([dir, '--baseline', baselinePath, '--format', 'json'], {
+      writeStdout: false,
+    });
+    expect(regressed.exitCode).toBe(1);
+    const parsed = JSON.parse(regressed.outputText) as {
+      summary: {
+        totalFindings: number;
+        p1: number;
+        baseline: { baselineTotal: number; suppressedCount: number; resolvedCount: number };
+      };
+      findings: { rule: string }[];
+    };
+    expect(parsed.summary.totalFindings).toBe(1);
+    expect(parsed.summary.p1).toBe(1);
+    expect(parsed.summary.baseline).toEqual({
+      baselineTotal: 2,
+      suppressedCount: 1,
+      resolvedCount: 1,
+    });
+    expect(parsed.findings[0]?.rule).toBe('tautology');
+  });
 });

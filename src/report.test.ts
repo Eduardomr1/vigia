@@ -250,6 +250,34 @@ describe('CLI formatting and options', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('parses config, rule selection, ignore, and baseline CLI flags', () => {
+    const parsed = parseArgs([
+      '--config',
+      'custom.vigiarc.json',
+      '--disable-rule',
+      'skipped-test,duplicate-test-title',
+      '--enable=skipped-test',
+      '--only-rules=no-assertion,tautology',
+      '--ignore',
+      '**/fixtures/**',
+      '--ignore=e2e/**',
+      '--baseline=.vigia-baseline.json',
+      '--update-baseline',
+      'tests',
+    ]);
+
+    expect(parsed).toMatchObject({
+      configPath: 'custom.vigiarc.json',
+      disableRules: ['skipped-test', 'duplicate-test-title'],
+      enableRules: ['skipped-test'],
+      onlyRules: ['no-assertion', 'tautology'],
+      ignore: ['**/fixtures/**', 'e2e/**'],
+      baselinePath: '.vigia-baseline.json',
+      updateBaseline: true,
+      root: 'tests',
+    });
+  });
 });
 
 describe('renderCodeframeSnippet', () => {
@@ -348,5 +376,40 @@ describe('renderRuleCatalog', () => {
     const md = renderRuleCatalog(RULE_CATALOG, 'markdown');
     expect(md).toContain(`## Vigía AST Rule Catalog (${RULE_CATALOG.length} rules)`);
     expect(md).toContain('| `no-assertion` | **P1** |');
+  });
+});
+
+describe('baseline summary rendering', () => {
+  it('renders baseline ratchet counts across terminal, markdown, and JSON formats', () => {
+    const clean = {
+      filesAnalyzed: 2,
+      findings: [],
+      baseline: { baselineTotal: 5, suppressedCount: 4, resolvedCount: 1 },
+    };
+    expect(renderTerminalReport(clean)).toBe(
+      'No new findings in 2 file(s) (4 baselined, 1 resolved).\n',
+    );
+    expect(renderReport(clean)).toContain(
+      'No new findings in 2 test files (4 baselined, 1 resolved).',
+    );
+
+    const withNew = {
+      filesAnalyzed: 1,
+      findings: [finding({ rule: 'tautology', line: 3 })],
+      baseline: { baselineTotal: 3, suppressedCount: 2, resolvedCount: 1 },
+    };
+    expect(renderTerminalReport(withNew)).toContain(
+      '1 finding(s): 1 P1, 0 P2, 0 P3 (2 baselined, 1 resolved)',
+    );
+    expect(renderReport(withNew)).toContain('Baseline ratchet: **2** baselined · **1** resolved.');
+
+    const json = JSON.parse(renderJson(withNew)) as {
+      summary: { baseline: { baselineTotal: number; suppressedCount: number; resolvedCount: number } };
+    };
+    expect(json.summary.baseline).toEqual({
+      baselineTotal: 3,
+      suppressedCount: 2,
+      resolvedCount: 1,
+    });
   });
 });
