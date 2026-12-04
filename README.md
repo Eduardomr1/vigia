@@ -85,7 +85,27 @@ Vigía requires a non-empty justification (`-- <reason>`). Orphan or unjustified
 
 - **Executive Markdown Table**: Emits GitHub PR comments with an executive summary table and file-by-file triage actions (`--format markdown`).
 - **Structured JSON**: Machine-readable findings and severity totals for custom pipelines (`--format json`).
-- **OASIS SARIF v2.1.0 (v1.10.0)**: Native integration with GitHub Code Scanning alerts covering every rule in `RULE_CATALOG` (`--format sarif -o results.sarif`).
+- **OASIS SARIF v2.1.0 (v1.11.0)**: Native integration with GitHub Code Scanning alerts covering every rule in `RULE_CATALOG` (`--format sarif -o results.sarif`).
+
+### Configuration & Baseline Ratchet (v1.11.0)
+
+Vigía auto-discovers `.vigiarc.json`, `vigia.config.json`, or a `"vigia"` block in `package.json` (or accepts `--config <file>`):
+
+```json
+{
+  "sourceRoot": "src",
+  "failOn": "P1",
+  "ignore": ["**/fixtures/**", "e2e/legacy/**"],
+  "rules": {
+    "skipped-test": "off",
+    "conditional-assertion": "P1"
+  },
+  "baseline": ".vigia-baseline.json"
+}
+```
+
+- **Rule policy & CLI overrides**: Disable or elevate rules per project, or override ad-hoc via `--disable-rule`, `--enable-rule`, `--only-rules`, and `--ignore`.
+- **Baseline ratchet mode**: Adopt Vigía on legacy suites without fixing every historical issue on day one. Run `--update-baseline` to capture deterministic SHA-256 fingerprints tolerant to line shifts, then pass `--baseline <file>` (or set `"baseline"` in config) so CI fails only on **new** findings while tracking resolved debt.
 
 ---
 
@@ -130,7 +150,7 @@ flowchart LR
         StdOut["Terminal CLI<br/>(text + --fail-on threshold)"]
         PRComment["GitHub PR Comment<br/>(Markdown executive table)"]
         JSONOut["Structured JSON<br/>(report.ts · renderJson)"]
-        SARIF["OASIS SARIF v2.1.0<br/>(sarif.ts · v1.10.0)"]
+        SARIF["OASIS SARIF v2.1.0<br/>(sarif.ts · v1.11.0)"]
         CodeScan["GitHub Code Scanning<br/>(Repository Security Alerts)"]
     end
 
@@ -267,7 +287,9 @@ You can also run it as a CLI, outside of CI:
 npx vigia src/**/*.test.ts --src src --format markdown
 npx vigia src --format sarif -o results.sarif
 npx vigia src --format json -o vigia-report.json
-npx vigia src --fail-on p2
+npx vigia src --fail-on p2 --disable-rule skipped-test
+npx vigia src --update-baseline --baseline .vigia-baseline.json
+npx vigia src --baseline .vigia-baseline.json
 ```
 
 ---
@@ -284,10 +306,10 @@ Written in TypeScript. Vigía never executes your tests — it only reads them, 
 
 ## Vigía tests itself
 
-The tool that polices assertions isn't exempt from them: **380 tests across 6 suites**, every rule covered by both a positive and a negative fixture, and a dedicated `self-check` CI job that runs Vigía against its own `src/` on every push.
+The tool that polices assertions isn't exempt from them: **412 tests across 8 suites**, every rule covered by both a positive and a negative fixture, and a dedicated `self-check` CI job that runs Vigía against its own `src/` on every push.
 
 ```bash
-npm test              # 380 tests
+npm test              # 412 tests
 node dist/cli.js src  # Vigía, on Vigía
 ```
 
