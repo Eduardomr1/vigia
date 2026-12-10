@@ -41,7 +41,7 @@ Real output from `node dist/cli.js ejemplo` against the fixture in this repo —
 
 ## What it detects
 
-Twenty-three AST-powered checks (plus cross-file orphan negative assertion analysis), all built on the same idea: a test that can't fail is worse than no test, because it occupies the place of one that would.
+Twenty-four AST-powered checks (plus cross-file orphan negative assertion analysis), all built on the same idea: a test that can't fail is worse than no test, because it occupies the place of one that would.
 
 | Rule | Severity | Example |
 |---|---|---|
@@ -59,6 +59,7 @@ Twenty-three AST-powered checks (plus cross-file orphan negative assertion analy
 | **Vacuous assertion** | P1 | `expect({}).toBeTruthy()` or `expect([]).toBeDefined()` checking truthiness on object literals |
 | **Missing `await`** | P1 | `expect(promise).rejects.toThrow()` with no `await` — the test ends before the promise settles |
 | **Assertion in `catch`** | P1 | `try { await op(); } catch (e) { expect(e)... }` without a failure guard in `try` — passes silently if `op()` never throws |
+| **Early return before assertion** | P1 | `if (!user) return; expect(user.active).toBe(true);` — returns cleanly before any assertion runs without `expect.hasAssertions()` |
 | **Focused test (`.only`)** | P1 | `it.only(...)` silently skips the rest of the suite in CI |
 | **Conditional assertion** | P2 | `if (ready) expect(user).toBe(...)` without `expect.hasAssertions()` guard — passes if condition is false |
 | **Duplicate test title** | P2 | Multiple tests sharing identical title in the same describe scope |
@@ -70,7 +71,7 @@ Twenty-three AST-powered checks (plus cross-file orphan negative assertion analy
 | **Skipped test** | P3 | `it.skip` / `xit` left behind past its reason for existing |
 | **Orphan negative assertion** | P1 / P2 | `queryByTestId('x')` expected to be null/absent, but `"x"` never appears anywhere in the source — the assertion can't fail because the thing it denies doesn't exist |
 
-The first twenty-three run on any Jest or Vitest test file, with native support for Cypress (`.should()`, `.and()`), Chai (`assert.*`) and Playwright's async locator matchers (`toBeVisible`, `toHaveText`, etc.). Every AST rule is registered in `RULE_CATALOG` and can be resolved programmatically via `getRuleById(id)`. The orphan negative check needs `--src` pointed at your source root, and also reads Maestro YAML flows for the same defect in E2E specs.
+The first twenty-four run on any Jest or Vitest test file, with native support for Cypress (`.should()`, `.and()`), Chai (`assert.*`), Playwright's async locator matchers (`toBeVisible`, `toHaveText`, etc.), and user-configured custom assertion helpers (`assertionHelpers` / `--assertion-helper`). Every AST rule is registered in `RULE_CATALOG` and can be resolved programmatically via `getRuleById(id)`. The orphan negative check needs `--src` pointed at your source root, and also reads Maestro YAML flows for the same defect in E2E specs.
 
 ### Inline Suppressions
 
@@ -99,6 +100,7 @@ Vigía auto-discovers `.vigiarc.json`, `vigia.config.json`, or a `"vigia"` block
   "sourceRoot": "src",
   "failOn": "P1",
   "ignore": ["**/fixtures/**", "e2e/legacy/**"],
+  "assertionHelpers": ["assertValidOrder", "testUtils.verifyPayload"],
   "rules": {
     "skipped-test": "off",
     "conditional-assertion": "P1"
@@ -107,7 +109,7 @@ Vigía auto-discovers `.vigiarc.json`, `vigia.config.json`, or a `"vigia"` block
 }
 ```
 
-- **Rule policy & CLI overrides**: Disable or elevate rules per project, or override ad-hoc via `--disable-rule`, `--enable-rule`, `--only-rules`, and `--ignore`.
+- **Rule policy & CLI overrides**: Disable or elevate rules per project, or override ad-hoc via `--disable-rule`, `--enable-rule`, `--only-rules`, `--assertion-helper`, and `--ignore`.
 - **Baseline ratchet mode**: Adopt Vigía on legacy suites without fixing every historical issue on day one. Run `--update-baseline` to capture deterministic SHA-256 fingerprints tolerant to line shifts, then pass `--baseline <file>` (or set `"baseline"` in config) so CI fails only on **new** findings while tracking resolved debt.
 
 ---
@@ -130,13 +132,13 @@ flowchart LR
         OrphanCollector["Identifier Collector<br/>collectKnownIds(sourceRoot)"]
     end
 
-    subgraph Rule_Engine["3. Semantic Rule Engine (rules.ts · 23 AST Rules)"]
+    subgraph Rule_Engine["3. Semantic Rule Engine (rules.ts · 24 AST Rules)"]
         direction TB
         Catalog["RULE_CATALOG & getRuleById()<br/>analyzeSource() Runner"]
         
         G1["Assertion Integrity (P1/P2)<br/>no-assertion · expect-without-matcher<br/>uninvoked-matcher · tautology<br/>identical-expression · vacuous-assertion<br/>reference-equality-on-literal · redundant-boolean"]
         G2["Async & Timer Safety (P1)<br/>missing-await · floating-timer-assertion<br/>unreturned-promise-assertion<br/>async-callback-in-sync-iterator<br/>async-test-with-done-callback"]
-        G3["Error & Control-Flow Guards (P1/P2)<br/>assertion-in-catch · swallowed-assertion-error<br/>conditional-assertion"]
+        G3["Error & Control-Flow Guards (P1/P2)<br/>assertion-in-catch · swallowed-assertion-error<br/>early-return-before-assertion · conditional-assertion"]
         G4["Suite & Flaky-Test Hygiene (P1/P2/P3)<br/>focused-test · skipped-test<br/>duplicate-test-title · mock-without-assertion<br/>weak-mock-call-assertion · non-deterministic-test-input<br/>shared-mutable-test-state"]
         G5["Cross-File Check (orphan.ts · P1/P2)<br/>orphan-negative-assertion"]
         
@@ -293,6 +295,7 @@ npx vigia src --format json -o vigia-report.json
 npx vigia src --quiet
 npx vigia --list-rules --format json
 npx vigia src --fail-on p2 --disable-rule skipped-test
+npx vigia src --assertion-helper assertValidOrder,testUtils.verifyPayload
 npx vigia src --update-baseline --baseline .vigia-baseline.json
 npx vigia src --baseline .vigia-baseline.json
 ```
@@ -311,10 +314,10 @@ Written in TypeScript. Vigía never executes your tests — it only reads them, 
 
 ## Vigía tests itself
 
-The tool that polices assertions isn't exempt from them: **424 tests across 8 suites**, every rule covered by both a positive and a negative fixture, and a dedicated `self-check` CI job that runs Vigía against its own `src/` on every push.
+The tool that polices assertions isn't exempt from them: **434 tests across 8 suites**, every rule covered by both a positive and a negative fixture, and a dedicated `self-check` CI job that runs Vigía against its own `src/` on every push.
 
 ```bash
-npm test              # 424 tests
+npm test              # 434 tests
 node dist/cli.js src  # Vigía, on Vigía
 ```
 
@@ -340,7 +343,7 @@ ejemplo/carrito.test.ts:31:5  P1  missing-await           expect(...).rejects wi
 Worth stating plainly, because a linter you can't trust is worse than none:
 
 - **It reasons about structure, not meaning.** A test with one weak assertion passes Vigía and still proves little. Vigía raises the floor; it doesn't measure quality.
-- **Custom assertion helpers** that wrap `expect` internally aren't recognized unless they match a known pattern — they read as absent.
+- **Custom assertion helpers** that wrap `expect` internally are not inferred automatically across files — register them in `assertionHelpers` (config) or `--assertion-helper` (CLI) so all assertion-aware rules recognize them.
 - **Only JavaScript and TypeScript**, plus Maestro YAML flows for the orphan-assertion check.
 - **Not yet run against a real production PR stream.** It's fully built and fully tested against its own fixtures; the next milestone is piloting it on a live repository.
 
