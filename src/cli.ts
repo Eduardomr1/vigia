@@ -16,6 +16,7 @@
  *   vigia --disable-rule <ids> disables comma-separated rule IDs
  *   vigia --enable-rule <ids>  re-enables comma-separated rule IDs disabled in config
  *   vigia --only-rules <ids>   runs only the specified comma-separated rule IDs
+ *   vigia --assertion-helper <names> registers custom assertion helper functions
  *   vigia --ignore <glob>      excludes matching test/flow files (repeatable)
  *   vigia --baseline <file>    ratchet mode: ignores findings captured in baseline JSON
  *   vigia --update-baseline    generates or refreshes the baseline JSON snapshot
@@ -54,6 +55,7 @@ export interface Args {
   readonly disableRules: string[];
   readonly enableRules: string[];
   readonly onlyRules: string[];
+  readonly assertionHelpers: string[];
   readonly ignore: string[];
   readonly baselinePath?: string;
   readonly updateBaseline: boolean;
@@ -108,6 +110,7 @@ export function parseArgs(argv: readonly string[]): Args {
   const disableRules: string[] = [];
   const enableRules: string[] = [];
   const onlyRules: string[] = [];
+  const assertionHelpers: string[] = [];
   const ignore: string[] = [];
   let baselinePath: string | undefined;
   let updateBaseline = false;
@@ -212,6 +215,28 @@ export function parseArgs(argv: readonly string[]): Args {
 
     if (arg.startsWith('--only-rules=')) {
       onlyRules.push(...splitRuleList(arg.slice('--only-rules='.length)));
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg === '--assertion-helper' || arg === '--assertion-helpers') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        assertionHelpers.push(...splitRuleList(next));
+        i += 1;
+      }
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--assertion-helper=')) {
+      assertionHelpers.push(...splitRuleList(arg.slice('--assertion-helper='.length)));
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--assertion-helpers=')) {
+      assertionHelpers.push(...splitRuleList(arg.slice('--assertion-helpers='.length)));
       collectingFiles = false;
       continue;
     }
@@ -339,6 +364,7 @@ export function parseArgs(argv: readonly string[]): Args {
     disableRules,
     enableRules,
     onlyRules,
+    assertionHelpers,
     ignore,
     updateBaseline,
     ...(sourceRoot ? { sourceRoot } : {}),
@@ -403,6 +429,7 @@ export function runCli(
     disableRules,
     enableRules,
     onlyRules,
+    assertionHelpers,
     ignore,
     baselinePath,
     updateBaseline,
@@ -430,6 +457,9 @@ export function runCli(
   const effectiveSourceRoot =
     sourceRoot ?? (cfg.sourceRoot ? resolveFromConfigDir(cfg.sourceRoot, loadedConfig.configPath) : undefined);
   const effectiveIgnore = [...(cfg.ignore ?? []), ...ignore];
+  const effectiveAssertionHelpers = Array.from(
+    new Set([...(cfg.assertionHelpers ?? []), ...assertionHelpers]),
+  );
   const effectiveQuiet = quiet || (cfg.quiet ?? false);
   const effectiveFailOn = effectiveQuiet ? 'P1' : (failOn ?? cfg.failOn ?? 'P1');
   const baseDir = loadedConfig.configPath ? path.dirname(loadedConfig.configPath) : root;
@@ -451,6 +481,9 @@ export function runCli(
       severityOverrides: policy.severityOverrides,
       ignore: effectiveIgnore,
       rootDir: baseDir,
+      ...(effectiveAssertionHelpers.length > 0
+        ? { assertionHelpers: effectiveAssertionHelpers }
+        : {}),
       ...(effectiveSourceRoot ? { sourceRoot: effectiveSourceRoot } : {}),
     });
     const sources = readFindingSources(rawForBaseline.findings);
@@ -479,6 +512,9 @@ export function runCli(
     severityOverrides: policy.severityOverrides,
     ignore: effectiveIgnore,
     rootDir: baseDir,
+    ...(effectiveAssertionHelpers.length > 0
+      ? { assertionHelpers: effectiveAssertionHelpers }
+      : {}),
     ...(effectiveSourceRoot ? { sourceRoot: effectiveSourceRoot } : {}),
     ...(baseline ? { baseline } : {}),
   });

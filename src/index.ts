@@ -1,5 +1,5 @@
 export { analyzeFiles, analyzeSource, collectTestFiles, isTestFile } from './analyze';
-export type { AnalyzeOptions } from './analyze';
+export type { AnalyzeOptions, AnalyzeSourceOptions } from './analyze';
 export {
   VigiaBaselineError,
   createBaseline,

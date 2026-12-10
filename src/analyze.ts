@@ -43,14 +43,38 @@ export interface AnalyzeOptions {
   readonly disabledRules?: ReadonlySet<string>;
   /** Per-rule severity overrides from configuration. */
   readonly severityOverrides?: ReadonlyMap<string, Severity>;
+  /** Custom assertion helper function names or dotted paths (e.g. `assertValidOrder`). */
+  readonly assertionHelpers?: readonly string[];
   /** Optional baseline snapshot used to filter out previously accepted findings. */
   readonly baseline?: VigiaBaseline;
 }
 
+export interface AnalyzeSourceOptions {
+  readonly assertionHelpers?: readonly string[];
+}
+
+function normalizeAssertionHelpers(
+  helpers?: readonly string[],
+): ReadonlySet<string> | undefined {
+  if (!helpers || helpers.length === 0) return undefined;
+  const cleaned = helpers.map((h) => h.trim()).filter((h) => h.length > 0);
+  return cleaned.length > 0 ? new Set(cleaned) : undefined;
+}
+
 /** Analyzes a file's contents. Kept separate from disk access so it's testable. */
-export function analyzeSource(file: string, code: string, active: readonly Rule[] = rules): Finding[] {
+export function analyzeSource(
+  file: string,
+  code: string,
+  active: readonly Rule[] = rules,
+  options?: AnalyzeSourceOptions,
+): Finding[] {
   const source = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true);
-  const context: RuleContext = { file, source };
+  const helperSet = normalizeAssertionHelpers(options?.assertionHelpers);
+  const context: RuleContext = {
+    file,
+    source,
+    ...(helperSet ? { assertionHelpers: helperSet } : {}),
+  };
 
   const rawFindings = active
     .flatMap((rule) => rule(context))
@@ -102,7 +126,9 @@ export function analyzeFiles(
     // YAML flows have no TypeScript AST: only the negative-assertion rule
     // applies to them.
     if (test) {
-      const sourceFindings = analyzeSource(file, code, active);
+      const sourceFindings = analyzeSource(file, code, active, {
+        ...(options.assertionHelpers ? { assertionHelpers: options.assertionHelpers } : {}),
+      });
       findings.push(
         ...(disabled ? sourceFindings.filter((f) => !disabled.has(f.rule)) : sourceFindings),
       );

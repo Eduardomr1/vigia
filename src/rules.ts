@@ -20,6 +20,8 @@ const SUITE_NAMES = new Set(['describe']);
 export interface RuleContext {
   readonly file: string;
   readonly source: ts.SourceFile;
+  /** Optional custom assertion helper names/dotted paths configured by the user. */
+  readonly assertionHelpers?: ReadonlySet<string>;
 }
 
 export type Rule = (context: RuleContext) => Finding[];
@@ -100,29 +102,24 @@ function walk(node: ts.Node, visit: (node: ts.Node) => void): void {
  */
 const ASSERTION_METHODS = new Set(['should', 'and']);
 
+/** Extracts a dotted identifier path such as `expect` or `helpers.assertOk`. */
+function dottedCalleePath(expression: ts.Expression): string | null {
+  if (ts.isIdentifier(expression)) return expression.text;
+  if (ts.isPropertyAccessExpression(expression)) {
+    const base = dottedCalleePath(expression.expression);
+    return base ? `${base}.${expression.name.text}` : null;
+  }
+  return null;
+}
+
 /** Does the node contain at least one assertion, in any of its forms? */
-function containsAssertion(node: ts.Node): boolean {
+function containsAssertion(node: ts.Node, assertionHelpers?: ReadonlySet<string>): boolean {
   let found = false;
 
   walk(node, (current) => {
     if (found || !ts.isCallExpression(current)) return;
-
-    const callee = current.expression;
-    if (calleeName(callee) === 'expect') {
+    if (isAssertionCallNode(current, assertionHelpers)) {
       found = true;
-      return;
-    }
-
-    if (ts.isPropertyAccessExpression(callee)) {
-      // .should(...) / .and(...) from Cypress
-      if (ASSERTION_METHODS.has(callee.name.text)) {
-        found = true;
-        return;
-      }
-      // assert.equal(...) and the rest, from Chai
-      if (ts.isIdentifier(callee.expression) && callee.expression.text === 'assert') {
-        found = true;
-      }
     }
   });
 
@@ -138,7 +135,7 @@ export const noAssertion: Rule = (context) => {
   walk(context.source, (node) => {
     if (!isTestCall(node)) return;
     const body = bodyOf(node);
-    if (!body || containsAssertion(body)) return;
+    if (!body || containsAssertion(body, context.assertionHelpers)) return;
 
     findings.push(
       finding(
@@ -700,13 +697,13 @@ export const assertionInCatch: Rule = (context) => {
     const body = bodyOf(node);
     if (!body) return;
 
-    if (hasAssertionPlan(body)) return;
+    if (hasAssertionPlanGuard(body)) return;
 
     walk(body, (inner) => {
       if (!ts.isTryStatement(inner)) return;
       if (!inner.catchClause) return;
 
-      if (!containsAssertion(inner.catchClause.block)) return;
+      if (!containsAssertion(inner.catchClause.block, context.assertionHelpers)) return;
       if (hasFailureGuard(inner.tryBlock)) return;
 
       findings.push(
@@ -724,23 +721,6 @@ export const assertionInCatch: Rule = (context) => {
 
   return findings;
 };
-
-function hasAssertionPlan(testBody: ts.Node): boolean {
-  let found = false;
-  walk(testBody, (node) => {
-    if (found || !ts.isCallExpression(node)) return;
-    if (ts.isPropertyAccessExpression(node.expression)) {
-      const prop = node.expression.name.text;
-      const target = node.expression.expression;
-      if (ts.isIdentifier(target) && target.text === 'expect') {
-        if (prop === 'assertions' || prop === 'hasAssertions') {
-          found = true;
-        }
-      }
-    }
-  });
-  return found;
-}
 
 function hasFailureGuard(root: ts.Node): boolean {
   let found = false;
@@ -1194,24 +1174,34 @@ function isInsidePromiseExecutor(node: ts.Node, boundary: ts.Node): boolean {
   return false;
 }
 
-function isAssertionCallNode(node: ts.CallExpression): boolean {
+function isAssertionCallNode(
+  node: ts.CallExpression,
+  assertionHelpers?: ReadonlySet<string>,
+): boolean {
   const callee = node.expression;
   if (calleeName(callee) === 'expect') return true;
   if (ts.isPropertyAccessExpression(callee)) {
     if (ASSERTION_METHODS.has(callee.name.text)) return true;
     if (ts.isIdentifier(callee.expression) && callee.expression.text === 'assert') return true;
   }
+  if (assertionHelpers && assertionHelpers.size > 0) {
+    const dotted = dottedCalleePath(callee);
+    if (dotted !== null && assertionHelpers.has(dotted)) return true;
+  }
   return false;
 }
 
-function containsDirectTimerAssertion(callbackBody: ts.Node): boolean {
+function containsDirectTimerAssertion(
+  callbackBody: ts.Node,
+  assertionHelpers?: ReadonlySet<string>,
+): boolean {
   let found = false;
 
   function visit(node: ts.Node): void {
     if (found) return;
     if (ts.isCallExpression(node)) {
       if (timerCalleeLabel(node.expression) !== null) return;
-      if (isAssertionCallNode(node)) {
+      if (isAssertionCallNode(node, assertionHelpers)) {
         found = true;
         return;
       }
@@ -1251,7 +1241,7 @@ export const floatingTimerAssertion: Rule = (context) => {
       if (!ts.isArrowFunction(callbackArg) && !ts.isFunctionExpression(callbackArg)) return;
 
       if (isInsidePromiseExecutor(inner, testFn.body)) return;
-      if (!containsDirectTimerAssertion(callbackArg.body)) return;
+      if (!containsDirectTimerAssertion(callbackArg.body, context.assertionHelpers)) return;
 
       findings.push(
         finding(
@@ -1558,21 +1548,17 @@ function isSpyOrMockCreation(expr: ts.Expression): { isCreation: boolean; kind: 
   return { isCreation: false, kind: '' };
 }
 
-function isIdentifierAsserted(identifierName: string, body: ts.Node): boolean {
+function isIdentifierAsserted(
+  identifierName: string,
+  body: ts.Node,
+  assertionHelpers?: ReadonlySet<string>,
+): boolean {
   let asserted = false;
 
   walk(body, (node) => {
     if (asserted || !ts.isCallExpression(node)) return;
 
-    const callee = node.expression;
-    const calleeStr = calleeName(callee);
-
-    const isAssertionCall =
-      calleeStr === 'expect' ||
-      calleeStr === 'assert' ||
-      (ts.isPropertyAccessExpression(callee) && ASSERTION_METHODS.has(callee.name.text));
-
-    if (isAssertionCall) {
+    if (isAssertionCallNode(node, assertionHelpers)) {
       walk(node, (inner) => {
         if (ts.isIdentifier(inner) && inner.text === identifierName) {
           asserted = true;
@@ -1607,7 +1593,7 @@ export const mockWithoutAssertion: Rule = (context) => {
       const isObservingSpy = kind.includes('spyOn') || /(?:spy|mock)/i.test(varName);
       if (!isObservingSpy) return;
 
-      if (!isIdentifierAsserted(varName, body)) {
+      if (!isIdentifierAsserted(varName, body, context.assertionHelpers)) {
         findings.push(
           finding(
             context,
@@ -1753,8 +1739,11 @@ export const uninvokedMatcher: Rule = (context) => {
   return findings;
 };
 
-function isOuterAssertionCallNode(node: ts.CallExpression): boolean {
-  if (!isAssertionCallNode(node)) return false;
+function isOuterAssertionCallNode(
+  node: ts.CallExpression,
+  assertionHelpers?: ReadonlySet<string>,
+): boolean {
+  if (!isAssertionCallNode(node, assertionHelpers)) return false;
   // If the parent is a PropertyAccessExpression whose expression is this call (e.g. expect(a).toBe),
   // this call is an intermediate call, not the outer assertion call.
   if (node.parent && ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node) {
@@ -1829,7 +1818,7 @@ export const conditionalAssertion: Rule = (context) => {
 
     walk(body, (inner) => {
       if (!ts.isCallExpression(inner)) return;
-      if (!isOuterAssertionCallNode(inner)) return;
+      if (!isOuterAssertionCallNode(inner, context.assertionHelpers)) return;
 
       const condKind = getEnclosingConditionalKind(inner, body);
       if (!condKind) return;
@@ -1978,7 +1967,7 @@ export const unreturnedPromiseAssertion: Rule = (context) => {
       if (propName !== 'then' && propName !== 'catch') return;
 
       // Must contain an assertion inside this .then/.catch call
-      if (!containsAssertion(inner)) return;
+      if (!containsAssertion(inner, context.assertionHelpers)) return;
 
       // Check if this promise call (or an outer chain wrapping it) is returned
       let curr: ts.Node = inner;
@@ -2058,7 +2047,10 @@ function hasDirectThrow(root: ts.Node): boolean {
   return found;
 }
 
-function containsTryScopedAssertion(tryBlock: ts.Block): boolean {
+function containsTryScopedAssertion(
+  tryBlock: ts.Block,
+  assertionHelpers?: ReadonlySet<string>,
+): boolean {
   let found = false;
 
   function visit(current: ts.Node): void {
@@ -2075,7 +2067,7 @@ function containsTryScopedAssertion(tryBlock: ts.Block): boolean {
     }
     if (
       ts.isCallExpression(current) &&
-      isAssertionCallNode(current) &&
+      isAssertionCallNode(current, assertionHelpers) &&
       !isAssertionPlanCall(current)
     ) {
       found = true;
@@ -2138,21 +2130,28 @@ function callsDoneWithError(root: ts.Node, doneParamName: string | null): boolea
   return found;
 }
 
-function catchHandlesFailure(root: ts.Node, doneParamName: string | null): boolean {
+function catchHandlesFailure(
+  root: ts.Node,
+  doneParamName: string | null,
+  assertionHelpers?: ReadonlySet<string>,
+): boolean {
   return (
     hasFailureGuard(root) ||
-    containsAssertion(root) ||
+    containsAssertion(root, assertionHelpers) ||
     callsDoneWithError(root, doneParamName) ||
     returnsPromiseRejection(root)
   );
 }
 
-function isThenChainWithAssertion(expr: ts.Expression): boolean {
+function isThenChainWithAssertion(
+  expr: ts.Expression,
+  assertionHelpers?: ReadonlySet<string>,
+): boolean {
   return (
     ts.isCallExpression(expr) &&
     ts.isPropertyAccessExpression(expr.expression) &&
     expr.expression.name.text === 'then' &&
-    containsAssertion(expr)
+    containsAssertion(expr, assertionHelpers)
   );
 }
 
@@ -2182,8 +2181,8 @@ export const swallowedAssertionError: Rule = (context) => {
 
     walk(testFn.body, (inner) => {
       if (ts.isTryStatement(inner) && inner.catchClause) {
-        if (!containsTryScopedAssertion(inner.tryBlock)) return;
-        if (catchHandlesFailure(inner.catchClause.block, doneParamName)) return;
+        if (!containsTryScopedAssertion(inner.tryBlock, context.assertionHelpers)) return;
+        if (catchHandlesFailure(inner.catchClause.block, doneParamName, context.assertionHelpers)) return;
 
         findings.push(
           finding(
@@ -2205,14 +2204,15 @@ export const swallowedAssertionError: Rule = (context) => {
       ) {
         const receiver = inner.expression.expression;
         const isSwallowedAsyncAssertion =
-          findAsyncExpect(receiver, playwright) !== null || isThenChainWithAssertion(receiver);
+          findAsyncExpect(receiver, playwright) !== null ||
+          isThenChainWithAssertion(receiver, context.assertionHelpers);
         if (!isSwallowedAsyncAssertion) return;
 
         const handler = inner.arguments[0];
         if (!handler || (!ts.isArrowFunction(handler) && !ts.isFunctionExpression(handler))) {
           return;
         }
-        if (catchHandlesFailure(handler.body, doneParamName)) return;
+        if (catchHandlesFailure(handler.body, doneParamName, context.assertionHelpers)) return;
 
         findings.push(
           finding(
@@ -2292,7 +2292,7 @@ export const asyncCallbackInSyncIterator: Rule = (context) => {
 
       const callback = inner.arguments[0];
       if (!callback || !isAsyncCallback(callback)) return;
-      if (!containsAssertion(callback.body)) return;
+      if (!containsAssertion(callback.body, context.assertionHelpers)) return;
 
       if (isPromiseArray && !isDiscardedOrDirectlyAwaited(inner)) {
         return;
@@ -3418,7 +3418,10 @@ function isFunctionScopeBoundary(node: ts.Node): boolean {
   );
 }
 
-function statementContainsDirectAssertion(node: ts.Node): boolean {
+function statementContainsDirectAssertion(
+  node: ts.Node,
+  assertionHelpers?: ReadonlySet<string>,
+): boolean {
   let found = false;
 
   function visit(current: ts.Node): void {
@@ -3435,7 +3438,7 @@ function statementContainsDirectAssertion(node: ts.Node): boolean {
       return;
     }
 
-    if (ts.isCallExpression(current) && isAssertionCallNode(current)) {
+    if (ts.isCallExpression(current) && isAssertionCallNode(current, assertionHelpers)) {
       found = true;
       return;
     }
@@ -3447,13 +3450,16 @@ function statementContainsDirectAssertion(node: ts.Node): boolean {
   return found;
 }
 
-function collectEarlyReturnsBeforeAssertion(body: ts.Block): ts.ReturnStatement[] {
+function collectEarlyReturnsBeforeAssertion(
+  body: ts.Block,
+  assertionHelpers?: ReadonlySet<string>,
+): ts.ReturnStatement[] {
   const earlyReturns: ts.ReturnStatement[] = [];
 
   function scanStatement(stmt: ts.Statement, asserted: boolean): void {
     if (ts.isReturnStatement(stmt)) {
       if (asserted) return;
-      if (stmt.expression && containsAssertion(stmt.expression)) return;
+      if (stmt.expression && containsAssertion(stmt.expression, assertionHelpers)) return;
       earlyReturns.push(stmt);
       return;
     }
@@ -3465,7 +3471,7 @@ function collectEarlyReturnsBeforeAssertion(body: ts.Block): ts.ReturnStatement[
         if (
           !localAsserted &&
           (ts.isExpressionStatement(child) || ts.isVariableStatement(child)) &&
-          statementContainsDirectAssertion(child)
+          statementContainsDirectAssertion(child, assertionHelpers)
         ) {
           localAsserted = true;
         }
@@ -3491,7 +3497,7 @@ function collectEarlyReturnsBeforeAssertion(body: ts.Block): ts.ReturnStatement[
           if (
             !clauseAsserted &&
             (ts.isExpressionStatement(child) || ts.isVariableStatement(child)) &&
-            statementContainsDirectAssertion(child)
+            statementContainsDirectAssertion(child, assertionHelpers)
           ) {
             clauseAsserted = true;
           }
@@ -3545,9 +3551,9 @@ export const earlyReturnBeforeAssertion: Rule = (context) => {
     if (!body || !ts.isBlock(body)) return;
 
     if (hasAssertionPlanGuard(body)) return;
-    if (!containsAssertion(body)) return;
+    if (!containsAssertion(body, context.assertionHelpers)) return;
 
-    const earlyReturns = collectEarlyReturnsBeforeAssertion(body);
+    const earlyReturns = collectEarlyReturnsBeforeAssertion(body, context.assertionHelpers);
     for (const ret of earlyReturns) {
       findings.push(
         finding(

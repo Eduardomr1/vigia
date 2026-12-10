@@ -16,6 +16,7 @@ export type RuleSetting = boolean | 'off' | Severity;
 export interface VigiaConfig {
   readonly rules?: Readonly<Record<string, RuleSetting>>;
   readonly ignore?: readonly string[];
+  readonly assertionHelpers?: readonly string[];
   readonly sourceRoot?: string;
   readonly failOn?: Severity;
   readonly quiet?: boolean;
@@ -112,6 +113,19 @@ export function validateConfig(raw: unknown, origin = 'config'): VigiaConfig {
     ignore = raw.ignore.map((pattern) => pattern.trim());
   }
 
+  let assertionHelpers: string[] | undefined;
+  if (raw.assertionHelpers !== undefined) {
+    if (
+      !Array.isArray(raw.assertionHelpers) ||
+      raw.assertionHelpers.some((item) => typeof item !== 'string' || item.trim() === '')
+    ) {
+      throw new VigiaConfigError(
+        `"assertionHelpers" in ${origin} must be an array of non-empty helper function names.`,
+      );
+    }
+    assertionHelpers = Array.from(new Set(raw.assertionHelpers.map((helper) => helper.trim())));
+  }
+
   let sourceRoot: string | undefined;
   if (raw.sourceRoot !== undefined) {
     if (typeof raw.sourceRoot !== 'string' || raw.sourceRoot.trim().length === 0) {
@@ -148,6 +162,7 @@ export function validateConfig(raw: unknown, origin = 'config'): VigiaConfig {
   return {
     ...(rules !== undefined ? { rules } : {}),
     ...(ignore !== undefined ? { ignore } : {}),
+    ...(assertionHelpers !== undefined ? { assertionHelpers } : {}),
     ...(sourceRoot !== undefined ? { sourceRoot } : {}),
     ...(failOn !== undefined ? { failOn } : {}),
     ...(quiet !== undefined ? { quiet } : {}),
