@@ -82,6 +82,7 @@ export const RULE_DESCRIPTIONS: Record<string, string> = {
   'shared-mutable-test-state': 'Shared module- or describe-scoped let variable is mutated across multiple tests without a beforeEach/afterEach reset hook.',
   'async-test-with-done-callback': 'Async test function declares a done/cb callback parameter, causing Jest/Vitest/Mocha hangs or double-resolution race errors.',
   'weak-mock-call-assertion': 'Spy or mock is asserted solely via .toHaveBeenCalled()/.toBeCalled() without verifying arguments or call count.',
+  'early-return-before-assertion': 'Test contains an early return path before any assertion executes without an assertion plan guard.',
   'unjustified-suppression': 'Inline suppression comment is missing required justification reason.',
   'unused-suppression': 'Inline suppression comment does not match any active finding on the target line.',
 };

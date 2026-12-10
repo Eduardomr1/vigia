@@ -6,6 +6,7 @@ import {
   asyncTestWithDoneCallback,
   conditionalAssertion,
   duplicateTestTitle,
+  earlyReturnBeforeAssertion,
   expectWithoutMatcher,
   floatingTimerAssertion,
   focusedTest,
@@ -3383,12 +3384,12 @@ describe('weakMockCallAssertion', () => {
 });
 
 describe('RULE_CATALOG & getRuleById', () => {
-  it('registers all 23 AST rules with unique IDs aligned with rules array', () => {
-    expect(RULE_CATALOG).toHaveLength(23);
-    expect(rules).toHaveLength(23);
+  it('registers all 24 AST rules with unique IDs aligned with rules array', () => {
+    expect(RULE_CATALOG).toHaveLength(24);
+    expect(rules).toHaveLength(24);
 
     const ids = RULE_CATALOG.map((entry) => entry.id);
-    expect(new Set(ids).size).toBe(23);
+    expect(new Set(ids).size).toBe(24);
     expect(RULE_CATALOG.map((entry) => entry.rule)).toEqual(rules);
   });
 
@@ -3399,6 +3400,7 @@ describe('RULE_CATALOG & getRuleById', () => {
     expect(getRuleById('shared-mutable-test-state')).toBe(sharedMutableTestState);
     expect(getRuleById('async-test-with-done-callback')).toBe(asyncTestWithDoneCallback);
     expect(getRuleById('weak-mock-call-assertion')).toBe(weakMockCallAssertion);
+    expect(getRuleById('early-return-before-assertion')).toBe(earlyReturnBeforeAssertion);
     expect(getRuleById('no-assertion')).toBe(noAssertion);
     expect(getRuleById('non-existent-rule')).toBeUndefined();
   });

@@ -53,6 +53,7 @@ export {
   asyncTestWithDoneCallback,
   conditionalAssertion,
   duplicateTestTitle,
+  earlyReturnBeforeAssertion,
   expectWithoutMatcher,
   floatingTimerAssertion,
   focusedTest,

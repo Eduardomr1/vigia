@@ -3405,6 +3405,166 @@ export const weakMockCallAssertion: Rule = (context) => {
   return findings;
 };
 
+function isFunctionScopeBoundary(node: ts.Node): boolean {
+  return (
+    ts.isArrowFunction(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isFunctionDeclaration(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isClassDeclaration(node) ||
+    ts.isClassExpression(node)
+  );
+}
+
+function statementContainsDirectAssertion(node: ts.Node): boolean {
+  let found = false;
+
+  function visit(current: ts.Node): void {
+    if (found) return;
+    if (current !== node && isFunctionScopeBoundary(current)) return;
+    if (ts.isConditionalExpression(current)) return;
+    if (
+      ts.isBinaryExpression(current) &&
+      (current.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        current.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        current.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+    ) {
+      visit(current.left);
+      return;
+    }
+
+    if (ts.isCallExpression(current) && isAssertionCallNode(current)) {
+      found = true;
+      return;
+    }
+
+    current.forEachChild(visit);
+  }
+
+  visit(node);
+  return found;
+}
+
+function collectEarlyReturnsBeforeAssertion(body: ts.Block): ts.ReturnStatement[] {
+  const earlyReturns: ts.ReturnStatement[] = [];
+
+  function scanStatement(stmt: ts.Statement, asserted: boolean): void {
+    if (ts.isReturnStatement(stmt)) {
+      if (asserted) return;
+      if (stmt.expression && containsAssertion(stmt.expression)) return;
+      earlyReturns.push(stmt);
+      return;
+    }
+
+    if (ts.isBlock(stmt)) {
+      let localAsserted = asserted;
+      for (const child of stmt.statements) {
+        scanStatement(child, localAsserted);
+        if (
+          !localAsserted &&
+          (ts.isExpressionStatement(child) || ts.isVariableStatement(child)) &&
+          statementContainsDirectAssertion(child)
+        ) {
+          localAsserted = true;
+        }
+      }
+      return;
+    }
+
+    if (asserted) return;
+
+    if (ts.isIfStatement(stmt)) {
+      scanStatement(stmt.thenStatement, false);
+      if (stmt.elseStatement) {
+        scanStatement(stmt.elseStatement, false);
+      }
+      return;
+    }
+
+    if (ts.isSwitchStatement(stmt)) {
+      for (const clause of stmt.caseBlock.clauses) {
+        let clauseAsserted = false;
+        for (const child of clause.statements) {
+          scanStatement(child, clauseAsserted);
+          if (
+            !clauseAsserted &&
+            (ts.isExpressionStatement(child) || ts.isVariableStatement(child)) &&
+            statementContainsDirectAssertion(child)
+          ) {
+            clauseAsserted = true;
+          }
+        }
+      }
+      return;
+    }
+
+    if (
+      ts.isForStatement(stmt) ||
+      ts.isForInStatement(stmt) ||
+      ts.isForOfStatement(stmt) ||
+      ts.isWhileStatement(stmt) ||
+      ts.isDoStatement(stmt)
+    ) {
+      scanStatement(stmt.statement, false);
+      return;
+    }
+
+    if (ts.isTryStatement(stmt)) {
+      scanStatement(stmt.tryBlock, asserted);
+      if (stmt.catchClause) {
+        scanStatement(stmt.catchClause.block, false);
+      }
+      if (stmt.finallyBlock) {
+        scanStatement(stmt.finallyBlock, false);
+      }
+      return;
+    }
+
+    if (ts.isLabeledStatement(stmt)) {
+      scanStatement(stmt.statement, asserted);
+    }
+  }
+
+  scanStatement(body, false);
+  return earlyReturns;
+}
+
+/**
+ * Flags early `return` statements inside a test body that can exit before any
+ * assertion executes without an assertion plan guard (`expect.assertions()` or
+ * `expect.hasAssertions()`).
+ */
+export const earlyReturnBeforeAssertion: Rule = (context) => {
+  const findings: Finding[] = [];
+
+  walk(context.source, (node) => {
+    if (!isTestCall(node) || isCurriedCallPrefix(node)) return;
+    const body = bodyOf(node);
+    if (!body || !ts.isBlock(body)) return;
+
+    if (hasAssertionPlanGuard(body)) return;
+    if (!containsAssertion(body)) return;
+
+    const earlyReturns = collectEarlyReturnsBeforeAssertion(body);
+    for (const ret of earlyReturns) {
+      findings.push(
+        finding(
+          context,
+          ret,
+          'early-return-before-assertion',
+          'P1',
+          `Test "${titleOf(node)}" can return early before any assertion executes.`,
+          'Throw an explicit error, assert the precondition before returning, or declare expect.hasAssertions() / expect.assertions(n).',
+        ),
+      );
+    }
+  });
+
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
@@ -3435,6 +3595,7 @@ export const RULE_CATALOG: readonly RuleDescriptor[] = [
   { id: 'shared-mutable-test-state', severity: 'P2', rule: sharedMutableTestState },
   { id: 'async-test-with-done-callback', severity: 'P1', rule: asyncTestWithDoneCallback },
   { id: 'weak-mock-call-assertion', severity: 'P2', rule: weakMockCallAssertion },
+  { id: 'early-return-before-assertion', severity: 'P1', rule: earlyReturnBeforeAssertion },
 ];
 
 export function getRuleById(id: string): Rule | undefined {
