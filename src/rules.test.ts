@@ -3381,6 +3381,216 @@ describe('weakMockCallAssertion', () => {
       ).toEqual([]);
     });
   });
+
+  describe('earlyReturnBeforeAssertion', () => {
+    it('flags conditional early return before any assertion executes', () => {
+      const result = findings(
+        `it('validates active user', async () => {
+           const user = await fetchUser();
+           if (!user) return;
+           expect(user.isActive).toBe(true);
+         });`,
+        [earlyReturnBeforeAssertion],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]).toMatchObject({
+        rule: 'early-return-before-assertion',
+        severity: 'P1',
+        line: 3,
+      });
+      expect(result[0]?.message).toContain('validates active user');
+    });
+
+    it('flags unconditional early return, switch-case return, and loop return before assertion', () => {
+      const result = findings(
+        `it('top level return', () => {
+           return;
+           expect(1).toBe(2);
+         });
+
+         it('switch and loop returns', () => {
+           switch (mode) {
+             case 'skip':
+               return;
+             default:
+               break;
+           }
+           for (const item of items) {
+             if (!item.ready) return;
+           }
+           expect(items.length).toBeGreaterThan(0);
+         });`,
+        [earlyReturnBeforeAssertion],
+      );
+
+      expect(result).toHaveLength(3);
+      expect(result.map((f) => f.rule)).toEqual([
+        'early-return-before-assertion',
+        'early-return-before-assertion',
+        'early-return-before-assertion',
+      ]);
+    });
+
+    it('accepts return statements that return an assertion or promise chain with assertions', () => {
+      expect(
+        findings(
+          `it('returns expect promise', () => {
+             return expect(fetchOrder()).resolves.toEqual({ ok: true });
+           });
+
+           it('returns promise chain asserting result', () => {
+             return fetchOrder().then((order) => {
+               expect(order.id).toBe(1);
+             });
+           });`,
+          [earlyReturnBeforeAssertion],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts early return after a guaranteed assertion or branch-local assertion', () => {
+      expect(
+        findings(
+          `it('early returns after prior assertion', () => {
+             const res = runCheck();
+             expect(res).toBeDefined();
+             if (!res.hasDetails) return;
+             expect(res.details).toHaveLength(2);
+           });
+
+           it('asserts inside branch before returning', () => {
+             if (fastPath) {
+               expect(fastPath.ok).toBe(true);
+               return;
+             }
+             expect(slowPath()).toBe(true);
+           });`,
+          [earlyReturnBeforeAssertion],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts assertion plan guards and ignores returns inside nested callbacks', () => {
+      expect(
+        findings(
+          `it('guarded with hasAssertions', () => {
+             expect.hasAssertions();
+             if (skipBranch) return;
+             expect(compute()).toBe(42);
+           });
+
+           it('guarded with assertions(n)', () => {
+             expect.assertions(1);
+             if (skipBranch) return;
+             expect(compute()).toBe(42);
+           });
+
+           it('ignores return inside nested map callback', () => {
+             const values = items.map((item) => {
+               if (!item) return 0;
+               return item.score;
+             });
+             expect(values).toEqual([10, 20]);
+           });`,
+          [earlyReturnBeforeAssertion],
+        ),
+      ).toEqual([]);
+    });
+
+    it('does not duplicate no-assertion when a test contains zero assertions', () => {
+      expect(
+        findings(
+          `it('empty test with return', () => {
+             if (flag) return;
+           });`,
+          [earlyReturnBeforeAssertion],
+        ),
+      ).toEqual([]);
+    });
+  });
+
+  describe('custom assertionHelpers support', () => {
+    it('recognizes bare and dotted custom assertion helpers across AST rules', () => {
+      const code = `
+        it('uses bare helper', () => {
+          const order = buildOrder();
+          assertValidOrder(order);
+        });
+
+        it('uses dotted helper', () => {
+          const spy = jest.fn();
+          trigger(spy);
+          testUtils.verifyPayload(spy, { ok: true });
+        });
+
+        it('respects helper in conditional and early-return rules', () => {
+          const result = buildOrder();
+          assertValidOrder(result);
+          if (!result.extra) return;
+          testUtils.verifyPayload(result.extra);
+        });
+      `;
+
+      expect(
+        analyzeSource('helpers.test.ts', code, undefined, {
+          assertionHelpers: ['assertValidOrder', 'testUtils.verifyPayload'],
+        }),
+      ).toEqual([]);
+
+      const withoutHelpers = analyzeSource('helpers.test.ts', code);
+      expect(withoutHelpers.some((f) => f.rule === 'no-assertion')).toBe(true);
+      expect(withoutHelpers.some((f) => f.rule === 'mock-without-assertion')).toBe(true);
+    });
+
+    it('integrates custom helpers with conditionalAssertion, assertionInCatch, and swallowedAssertionError', () => {
+      const conditionalCode = `
+        it('conditional custom helper', () => {
+          if (ready) {
+            assertValidOrder(order);
+          }
+        });
+      `;
+      const condFindings = analyzeSource('cond.test.ts', conditionalCode, [conditionalAssertion], {
+        assertionHelpers: ['assertValidOrder'],
+      });
+      expect(condFindings).toHaveLength(1);
+      expect(condFindings[0]?.rule).toBe('conditional-assertion');
+
+      const catchCode = `
+        it('helper in catch', async () => {
+          try {
+            await risky();
+          } catch (err) {
+            assertDomainError(err);
+          }
+        });
+      `;
+      const catchFindings = analyzeSource('catch.test.ts', catchCode, [assertionInCatch], {
+        assertionHelpers: ['assertDomainError'],
+      });
+      expect(catchFindings).toHaveLength(1);
+      expect(catchFindings[0]?.rule).toBe('assertion-in-catch');
+
+      const swallowedCode = `
+        it('swallowed helper error', () => {
+          try {
+            assertValidOrder(order);
+          } catch (err) {
+            console.log(err);
+          }
+        });
+      `;
+      const swallowedFindings = analyzeSource(
+        'swallowed.test.ts',
+        swallowedCode,
+        [swallowedAssertionError],
+        { assertionHelpers: ['assertValidOrder'] },
+      );
+      expect(swallowedFindings).toHaveLength(1);
+      expect(swallowedFindings[0]?.rule).toBe('swallowed-assertion-error');
+    });
+  });
 });
 
 describe('RULE_CATALOG & getRuleById', () => {

@@ -26,6 +26,7 @@ describe('validateConfig', () => {
         'orphan-negative-assertion': 'P3',
       },
       ignore: ['**/fixtures/**', 'legacy/*.test.ts'],
+      assertionHelpers: ['assertValidOrder', 'testUtils.verifyPayload'],
       sourceRoot: 'src',
       failOn: 'p2',
       quiet: true,
@@ -41,6 +42,7 @@ describe('validateConfig', () => {
         'orphan-negative-assertion': 'P3',
       },
       ignore: ['**/fixtures/**', 'legacy/*.test.ts'],
+      assertionHelpers: ['assertValidOrder', 'testUtils.verifyPayload'],
       sourceRoot: 'src',
       failOn: 'P2',
       quiet: true,
@@ -56,6 +58,8 @@ describe('validateConfig', () => {
     expect(() => validateConfig({ rules: { 'no-assertion': 'P9' } })).toThrow(VigiaConfigError);
     expect(() => validateConfig({ ignore: [123] })).toThrow(VigiaConfigError);
     expect(() => validateConfig({ ignore: [''] })).toThrow(VigiaConfigError);
+    expect(() => validateConfig({ assertionHelpers: 'assertOk' })).toThrow(VigiaConfigError);
+    expect(() => validateConfig({ assertionHelpers: ['   '] })).toThrow(VigiaConfigError);
     expect(() => validateConfig({ sourceRoot: '' })).toThrow(VigiaConfigError);
     expect(() => validateConfig({ failOn: 'P9' })).toThrow(VigiaConfigError);
     expect(() => validateConfig({ quiet: 'yes' })).toThrow(VigiaConfigError);

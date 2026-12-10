@@ -232,4 +232,19 @@ describe('applySuppressions', () => {
     expect(findings.filter((f) => f.rule === 'weak-mock-call-assertion')).toHaveLength(0);
     expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
   });
+
+  it('suppresses early-return-before-assertion with valid justification', () => {
+    const code = `
+      it('skips when environment capability is unavailable', () => {
+        if (!supportsFeature()) {
+          // vigia-ignore-next-line early-return-before-assertion -- optional environment guard
+          return;
+        }
+        expect(runFeature()).toBe(true);
+      });
+    `;
+    const findings = analyzeSource('test.spec.ts', code);
+    expect(findings.filter((f) => f.rule === 'early-return-before-assertion')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
+  });
 });

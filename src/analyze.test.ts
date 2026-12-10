@@ -493,4 +493,50 @@ describe('CLI integration: codeframes, --list-rules, and --quiet', () => {
     });
     expect(parsed.findings[0]?.rule).toBe('tautology');
   });
+
+  it('merges assertionHelpers from .vigiarc.json and --assertion-helper CLI flags', () => {
+    write(
+      '.vigiarc.json',
+      JSON.stringify({
+        assertionHelpers: ['assertValidOrder'],
+      }),
+    );
+    write(
+      'orders.test.ts',
+      [
+        "describe('orders', () => {",
+        "  it('validates via config helper', () => {",
+        '    assertValidOrder(buildOrder());',
+        '  });',
+        "  it('validates via cli helper', () => {",
+        '    helpers.verifyReceipt(buildReceipt());',
+        '  });',
+        "  it('flags early return before assertion', () => {",
+        '    if (!ready) return;',
+        '    assertValidOrder(buildOrder());',
+        '  });',
+        '});',
+      ].join('\n'),
+    );
+
+    const withoutCliFlag = runCli([dir, '--format', 'json'], { writeStdout: false });
+    expect(withoutCliFlag.exitCode).toBe(1);
+    const parsedWithoutCli = JSON.parse(withoutCliFlag.outputText) as {
+      findings: { rule: string }[];
+    };
+    expect(parsedWithoutCli.findings.map((f) => f.rule)).toEqual([
+      'no-assertion',
+      'early-return-before-assertion',
+    ]);
+
+    const withCliFlag = runCli(
+      [dir, '--assertion-helper', 'helpers.verifyReceipt', '--format', 'json'],
+      { writeStdout: false },
+    );
+    expect(withCliFlag.exitCode).toBe(1);
+    const parsedWithCli = JSON.parse(withCliFlag.outputText) as {
+      findings: { rule: string }[];
+    };
+    expect(parsedWithCli.findings.map((f) => f.rule)).toEqual(['early-return-before-assertion']);
+  });
 });
