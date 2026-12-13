@@ -14,6 +14,7 @@ import {
   identicalExpression,
   missingAwait,
   mockWithoutAssertion,
+  mutableClockWithoutFakeTimers,
   noAssertion,
   nonDeterministicTestInput,
   redundantBooleanAssertion,
@@ -3593,13 +3594,332 @@ describe('weakMockCallAssertion', () => {
   });
 });
 
+describe('mutableClockWithoutFakeTimers', () => {
+  describe('positive cases', () => {
+    it('flags unmocked Date.now(), new Date(), and performance.now() inside assertions and custom helpers', () => {
+      const result = findings(
+        `it('asserts against wall-clock APIs', async () => {
+           expect(Date.now()).toBeGreaterThan(0);
+           expect(item.updatedAt).toEqual(new Date());
+           expect(performance.now() - startedAt).toBeLessThan(100);
+           expect.soft(globalThis.performance.now()).toBeGreaterThanOrEqual(0);
+           await expect.poll(() => new window.Date().getTime()).toBeGreaterThan(0);
+           await expect(saveEntry({ at: global.Date.now() })).resolves.toBeDefined();
+           assert.isAbove(performance.now(), 0);
+           assert(Date.now() > 0);
+           cy.wrap(Date.now()).should('be.gt', 0);
+           cy.get('.ts').should('eq', new Date().getUTCFullYear());
+         });`,
+        [mutableClockWithoutFakeTimers],
+      );
+
+      expect(result).toHaveLength(10);
+      expect(result[0]?.rule).toBe('mutable-clock-without-fake-timers');
+      expect(result[0]?.severity).toBe('P2');
+      expect(result[0]?.message).toContain('Assertion in "asserts against wall-clock APIs"');
+      expect(result[0]?.message).toContain('Date.now()');
+      expect(result[1]?.message).toContain('new Date()');
+      expect(result[2]?.message).toContain('performance.now()');
+      expect(result[2]?.hint).toContain('stub performance.now()');
+      expect(result[3]?.message).toContain('performance.now()');
+      expect(result[4]?.message).toContain('new Date()');
+      expect(result[5]?.message).toContain('Date.now()');
+      expect(result[6]?.message).toContain('performance.now()');
+      expect(result[7]?.message).toContain('Date.now()');
+      expect(result[8]?.message).toContain('Date.now()');
+      expect(result[9]?.message).toContain('new Date()');
+
+      const helperFindings = analyzeSource(
+        'custom-clock.test.ts',
+        `it('passes wall clock into custom assertion helper', () => {
+           assertValidTimestamp(new Date());
+         });`,
+        [mutableClockWithoutFakeTimers],
+        { assertionHelpers: ['assertValidTimestamp'] },
+      );
+      expect(helperFindings).toHaveLength(1);
+      expect(helperFindings[0]?.message).toContain('new Date()');
+    });
+
+    it('flags unmocked wall-clock calls inside comparisons without double-reporting assertions', () => {
+      const result = findings(
+        `test('compares wall clock directly in test body', () => {
+           if (Date.now() > deadline) {
+             throw new Error('expired');
+           }
+           const fastEnough = performance.now() - startedAt < 50;
+           const matchesYear = new Date().getUTCFullYear() === 2026;
+           const notMidnight = new self.Date().getUTCHours() !== 0;
+           while (Date.now() <= waitUntil) {
+             step();
+           }
+           const label = performance.now() >= 10 ? 'slow' : 'fast';
+           expect(Date.now() > startedAt).toBe(true);
+           expect(fastEnough && matchesYear && notMidnight && label.length > 0).toBe(true);
+         });`,
+        [mutableClockWithoutFakeTimers],
+      );
+
+      expect(result).toHaveLength(7);
+      expect(result[0]?.message).toContain('Comparison in "compares wall clock directly in test body"');
+      expect(result[0]?.message).toContain('Date.now()');
+      expect(result[1]?.message).toContain('performance.now()');
+      expect(result[2]?.message).toContain('new Date()');
+      expect(result[3]?.message).toContain('new Date()');
+      expect(result[4]?.message).toContain('Date.now()');
+      expect(result[5]?.message).toContain('performance.now()');
+      expect(result[6]?.message).toContain('Assertion in "compares wall clock directly in test body"');
+      expect(result[6]?.message).toContain('Date.now()');
+      // Line 12 expect(Date.now() > startedAt).toBe(true) is reported once as Assertion, not Comparison
+      expect(
+        findings(
+          `it('single report on comparison inside expect', () => {
+             expect(Date.now() > startedAt).toBe(true);
+           });`,
+          [mutableClockWithoutFakeTimers],
+        ),
+      ).toHaveLength(1);
+    });
+
+    it('isolates fake-timer setups across sibling tests, suites, spy targets, and restoration order', () => {
+      const result = findings(
+        `describe('isolated clock scopes', () => {
+           it('uses fake timers locally', () => {
+             jest.useFakeTimers();
+             expect(Date.now()).toBe(0);
+           });
+
+           it('does not inherit fake timers from sibling test', () => {
+             expect(Date.now()).toBeGreaterThan(0);
+           });
+
+           it('spies only on Date.now so new Date and performance.now remain mutable', () => {
+             jest.spyOn(Date, 'now').mockReturnValue(100);
+             expect(Date.now()).toBe(100);
+             expect(new Date().getTime()).toBe(100);
+             expect(performance.now()).toBeGreaterThan(0);
+           });
+
+           it('checks wall clock before enabling fake timers and after restoring real timers', () => {
+             expect(Date.now()).toBeGreaterThan(0);
+             jest.useFakeTimers();
+             expect(Date.now()).toBe(0);
+             jest.useRealTimers();
+             expect(Date.now()).toBeGreaterThan(0);
+           });
+
+           it('restores sinon clock, playwright clock, node mock timers, and stubs mid-test', () => {
+             const clock = sinon.useFakeTimers();
+             expect(Date.now()).toBe(0);
+             clock.restore();
+             expect(Date.now()).toBeGreaterThan(0);
+
+             sinon.useFakeTimers();
+             sinon.restore();
+             expect(new Date().getFullYear()).toBe(2026);
+
+             page.clock.install();
+             page.clock.uninstall();
+             expect(Date.now()).toBeGreaterThan(0);
+
+             t.mock.timers.enable();
+             t.mock.timers.reset();
+             expect(Date.now()).toBeGreaterThan(0);
+
+             vi.stubGlobal('performance', { now: () => 5 });
+             expect(performance.now()).toBe(5);
+             vi.unstubAllGlobals();
+             expect(performance.now()).toBeGreaterThan(0);
+
+             jest.spyOn(performance, 'now').mockReturnValue(1);
+             jest.restoreAllMocks();
+             expect(performance.now()).toBeGreaterThan(0);
+           });
+         });
+
+         describe('parent with beforeEach fake timers', () => {
+           beforeEach(() => {
+             vi.useFakeTimers();
+           });
+
+           describe('child opting out to real timers', () => {
+             beforeEach(() => {
+               vi.useRealTimers();
+             });
+
+             it('flags real clock after opt-out', () => {
+               expect(Date.now()).toBeGreaterThan(0);
+             });
+           });
+         });`,
+        [mutableClockWithoutFakeTimers],
+      );
+
+      expect(result).toHaveLength(12);
+      expect(result[0]?.message).toContain('does not inherit fake timers from sibling test');
+      expect(result[1]?.message).toContain('new Date()');
+      expect(result[2]?.message).toContain('performance.now()');
+      expect(result[3]?.message).toContain('checks wall clock before enabling');
+      expect(result[4]?.message).toContain('checks wall clock before enabling');
+      expect(result[11]?.message).toContain('flags real clock after opt-out');
+    });
+  });
+
+  describe('safe patterns (no false positives)', () => {
+    it('accepts assertions and comparisons when fake timers or setSystemTime are active in test, suite, or hooks', () => {
+      expect(
+        findings(
+          `function enableSuiteClock() {
+             vi.useFakeTimers();
+             vi.setSystemTime(new Date('2026-12-13T12:00:00Z'));
+           }
+
+           describe('jest beforeEach and afterEach cleanup', () => {
+             let clock;
+             beforeEach(() => {
+               jest.useFakeTimers();
+               jest.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+             });
+             afterEach(() => {
+               jest.useRealTimers();
+             });
+
+             it('checks Date.now, new Date, and performance.now safely', () => {
+               expect(Date.now()).toBe(1767225600000);
+               expect(new Date().getUTCFullYear()).toBe(2026);
+               expect(performance.now()).toBeGreaterThanOrEqual(0);
+               if (Date.now() < 0) throw new Error('impossible');
+             });
+           });
+
+           describe('helper hook and mocha before/after', () => {
+             beforeEach(enableSuiteClock);
+
+             it('inherits fake timers from helper hook', () => {
+               expect(Date.now()).toBe(1797163200000);
+             });
+           });
+
+           describe('mocha hooks and sinon clock variable', () => {
+             let sinonClock;
+             before(() => {
+               sinonClock = sinon.useFakeTimers();
+             });
+             after(() => {
+               sinonClock.restore();
+             });
+
+             it('accepts assertions protected by sinon before hook', () => {
+               expect(Date.now()).toBe(0);
+             });
+           });
+
+           it('supports standalone setSystemTime, useFakeTimers, FakeTimers, cy.clock, playwright, node:test, and finally cleanup', () => {
+             setSystemTime(1700000000000);
+             expect(new Date().getTime()).toBe(1700000000000);
+
+             useFakeTimers();
+             try {
+               expect(Date.now()).toBe(0);
+             } finally {
+               useRealTimers();
+             }
+
+             FakeTimers.install();
+             expect(Date.now()).toBe(0);
+
+             cy.clock();
+             cy.wrap(Date.now()).should('eq', 0);
+
+             page.clock.install();
+             page.clock.setFixedTime(new Date('2026-12-13T00:00:00Z'));
+             expect(Date.now()).toBeGreaterThan(0);
+
+             t.mock.timers.enable();
+             t.mock.timers.setTime(1000);
+             expect(Date.now()).toBe(1000);
+           });`,
+          [mutableClockWithoutFakeTimers],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts targeted spies/stubs, setup fixtures, timestamps outside expectations, deterministic Dates, and shadowed bindings', () => {
+      expect(
+        findings(
+          `import { performance } from 'node:perf_hooks';
+
+           const MODULE_FIXTURE = { createdAt: new Date(), ts: Date.now() };
+
+           beforeEach(() => {
+             const bootTime = Date.now();
+             if (bootTime < 0) throw new Error('invalid');
+           });
+
+           it('uses targeted spies and stubGlobal', () => {
+             jest.spyOn(Date, 'now').mockReturnValue(42);
+             expect(Date.now()).toBe(42);
+
+             vi.spyOn(performance, 'now').mockReturnValue(15);
+             expect(performance.now()).toBe(15);
+
+             jest.spyOn(globalThis, 'Date');
+             expect(new Date().getTime()).toBeGreaterThan(0);
+
+             jest.spyOn(globalThis, 'performance');
+             expect(performance.now()).toBeGreaterThanOrEqual(0);
+
+             vi.stubGlobal('Date', MockDate);
+             expect(new Date().getUTCFullYear()).toBe(2026);
+
+             vi.stubGlobal('performance', { now: () => 99 });
+             expect(globalThis.performance.now()).toBe(99);
+           });
+
+           it('ignores setup fixtures, timestamps outside assertions/comparisons, and fixed Date constructors', () => {
+             const startedAt = Date.now();
+             const perfStart = performance.now();
+             const payload = { id: 'ord-1', createdAt: new Date(), startedAt };
+             const elapsed = performance.now() - perfStart;
+             const fixedIso = new Date('2026-12-13T00:00:00Z');
+             const fixedEpoch = new Date(1700000000000);
+
+             expect(payload.id).toBe('ord-1');
+             expect(elapsed).toBeGreaterThanOrEqual(0);
+             expect(fixedIso.getUTCFullYear()).toBe(2026);
+             expect(fixedEpoch.getTime()).toBe(1700000000000);
+             expect(new Date('2026-01-01') < new Date('2026-12-31')).toBe(true);
+             expect(clock.now()).toBeGreaterThan(0);
+             expect(Date.now).toBeDefined();
+             expect(typeof performance.now).toBe('function');
+             cy.visit('/orders?ts=' + Date.now()).should('exist');
+             assert(startedAt > 0);
+             expect(MODULE_FIXTURE.ts).toBeGreaterThan(0);
+           });
+
+           it('ignores locally shadowed performance or Date identifiers', () => {
+             const performance = { now: () => 123 };
+             expect(performance.now()).toBe(123);
+
+             const checkDate = (Date: { now: () => number }) => {
+               expect(Date.now()).toBe(7);
+             };
+             checkDate({ now: () => 7 });
+           });`,
+          [mutableClockWithoutFakeTimers],
+        ),
+      ).toEqual([]);
+    });
+  });
+});
+
 describe('RULE_CATALOG & getRuleById', () => {
-  it('registers all 24 AST rules with unique IDs aligned with rules array', () => {
-    expect(RULE_CATALOG).toHaveLength(24);
-    expect(rules).toHaveLength(24);
+  it('registers all 25 AST rules with unique IDs aligned with rules array', () => {
+    expect(RULE_CATALOG).toHaveLength(25);
+    expect(rules).toHaveLength(25);
 
     const ids = RULE_CATALOG.map((entry) => entry.id);
-    expect(new Set(ids).size).toBe(24);
+    expect(new Set(ids).size).toBe(25);
     expect(RULE_CATALOG.map((entry) => entry.rule)).toEqual(rules);
   });
 
@@ -3611,6 +3931,7 @@ describe('RULE_CATALOG & getRuleById', () => {
     expect(getRuleById('async-test-with-done-callback')).toBe(asyncTestWithDoneCallback);
     expect(getRuleById('weak-mock-call-assertion')).toBe(weakMockCallAssertion);
     expect(getRuleById('early-return-before-assertion')).toBe(earlyReturnBeforeAssertion);
+    expect(getRuleById('mutable-clock-without-fake-timers')).toBe(mutableClockWithoutFakeTimers);
     expect(getRuleById('no-assertion')).toBe(noAssertion);
     expect(getRuleById('non-existent-rule')).toBeUndefined();
   });

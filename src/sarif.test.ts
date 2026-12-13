@@ -671,6 +671,51 @@ describe('CLI --format sarif and output options (-o, --output)', () => {
         expect(rule.shortDescription.text).not.toContain('Test quality rule:');
       }
     });
+
+    it('serializes mutable-clock-without-fake-timers with OASIS SARIF v2.1.0 schema compliance', () => {
+      const fixtureFile = path.join(tmpDir, 'mutable-clock.test.ts');
+      fs.writeFileSync(
+        fixtureFile,
+        `describe('clock defects', () => {
+          it('reads performance.now and Date.now without fake timers', () => {
+            expect(performance.now()).toBeLessThan(100);
+            if (Date.now() > deadline) {
+              throw new Error('expired');
+            }
+          });
+          it('respects fake-timer setup', () => {
+            vi.useFakeTimers();
+            expect(Date.now()).toBe(0);
+          });
+        });`,
+        'utf8',
+      );
+
+      const cliResult = runCli(
+        [
+          '--files',
+          fixtureFile,
+          '--only-rules',
+          'mutable-clock-without-fake-timers',
+          '--format',
+          'sarif',
+          '--fail-on',
+          'p2',
+        ],
+        { writeStdout: false },
+      );
+      expect(cliResult.exitCode).toBe(1);
+
+      const parsed = JSON.parse(cliResult.outputText) as SarifLog;
+      expect(validateSarifCompliance(parsed).valid).toBe(true);
+
+      const driverRules = parsed.runs[0]?.tool.driver.rules ?? [];
+      expect(driverRules).toHaveLength(1);
+      expect(driverRules[0]?.id).toBe('mutable-clock-without-fake-timers');
+      expect(driverRules[0]?.defaultConfiguration.level).toBe('warning');
+      expect(driverRules[0]?.shortDescription.text).not.toContain('Test quality rule:');
+      expect(parsed.runs[0]?.results).toHaveLength(2);
+    });
   });
 });
 

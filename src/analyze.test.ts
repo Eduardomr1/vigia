@@ -175,8 +175,9 @@ describe('analyzeFiles', () => {
 
     const result = analyzeFiles([a, b]);
     expect(result.filesAnalyzed).toBe(2);
-    expect(result.findings).toHaveLength(2);
+    expect(result.findings).toHaveLength(3);
     expect(result.findings.some((f) => f.rule === 'non-deterministic-test-input')).toBe(true);
+    expect(result.findings.some((f) => f.rule === 'mutable-clock-without-fake-timers')).toBe(true);
     expect(result.findings.some((f) => f.rule === 'shared-mutable-test-state')).toBe(true);
 
     const stateRule = getRuleById('shared-mutable-test-state');
@@ -184,6 +185,46 @@ describe('analyzeFiles', () => {
     const filtered = analyzeFiles([a, b], { rules: stateRule ? [stateRule] : [] });
     expect(filtered.findings).toHaveLength(1);
     expect(filtered.findings[0]?.rule).toBe('shared-mutable-test-state');
+  });
+
+  it('detects mutable-clock-without-fake-timers across assertions and comparisons while respecting fake-timer scopes', () => {
+    const unmocked = write(
+      'unmocked-clock.test.ts',
+      `it('measures real clock', () => {
+         const baseline = performance.now();
+         expect(baseline).toBeGreaterThanOrEqual(0);
+         expect(performance.now()).toBeLessThan(100);
+         if (Date.now() > deadline) {
+           throw new Error('late');
+         }
+       });`,
+    );
+    const faked = write(
+      'faked-clock.test.ts',
+      `describe('faked suite', () => {
+         beforeEach(() => {
+           vi.useFakeTimers();
+           vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+         });
+         it('checks deterministic clock', () => {
+           const fixture = { createdAt: new Date() };
+           expect(fixture.createdAt.getUTCFullYear()).toBe(2026);
+           expect(Date.now()).toBe(1797120000000);
+         });
+       });`,
+    );
+
+    const clockRule = getRuleById('mutable-clock-without-fake-timers');
+    expect(clockRule).toBeDefined();
+
+    const result = analyzeFiles([unmocked, faked], {
+      rules: clockRule ? [clockRule] : [],
+    });
+    expect(result.filesAnalyzed).toBe(2);
+    expect(result.findings).toHaveLength(2);
+    expect(result.findings.every((f) => f.rule === 'mutable-clock-without-fake-timers')).toBe(true);
+    expect(result.findings[0]?.message).toContain('performance.now()');
+    expect(result.findings[1]?.message).toContain('Date.now()');
   });
 
   it('detects async-test-with-done-callback and weak-mock-call-assertion in multi-file fixture analysis', () => {
@@ -382,6 +423,7 @@ describe('CLI integration: codeframes, --list-rules, and --quiet', () => {
     };
     expect(payload.totalRules).toBe(RULE_CATALOG.length);
     expect(payload.rules.some((r) => r.id === 'shared-mutable-test-state')).toBe(true);
+    expect(payload.rules.some((r) => r.id === 'mutable-clock-without-fake-timers')).toBe(true);
   });
 
   it('auto-discovers .vigiarc.json, applies ignore globs, rule overrides, and CLI rule flags', () => {
