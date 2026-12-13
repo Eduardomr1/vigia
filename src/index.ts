@@ -61,6 +61,7 @@ export {
   identicalExpression,
   missingAwait,
   mockWithoutAssertion,
+  mutableClockWithoutFakeTimers,
   noAssertion,
   nonDeterministicTestInput,
   redundantBooleanAssertion,

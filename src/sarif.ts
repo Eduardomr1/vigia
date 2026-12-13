@@ -83,6 +83,7 @@ export const RULE_DESCRIPTIONS: Record<string, string> = {
   'async-test-with-done-callback': 'Async test function declares a done/cb callback parameter, causing Jest/Vitest/Mocha hangs or double-resolution race errors.',
   'weak-mock-call-assertion': 'Spy or mock is asserted solely via .toHaveBeenCalled()/.toBeCalled() without verifying arguments or call count.',
   'early-return-before-assertion': 'Test contains an early return path before any assertion executes without an assertion plan guard.',
+  'mutable-clock-without-fake-timers': 'Assertion or comparison reads unmocked wall-clock time (Date.now(), new Date(), performance.now()) without fake-timer setup.',
   'unjustified-suppression': 'Inline suppression comment is missing required justification reason.',
   'unused-suppression': 'Inline suppression comment does not match any active finding on the target line.',
 };

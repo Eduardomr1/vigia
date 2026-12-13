@@ -3571,6 +3571,619 @@ export const earlyReturnBeforeAssertion: Rule = (context) => {
   return findings;
 };
 
+type ClockApiName = 'Date.now()' | 'new Date()' | 'performance.now()';
+
+interface ClockMockState {
+  fakeTimers: boolean;
+  dateClassSpy: boolean;
+  dateClassStubGlobal: boolean;
+  dateNowSpy: boolean;
+  performanceClassSpy: boolean;
+  performanceStubGlobal: boolean;
+  performanceNowSpy: boolean;
+}
+
+type ClockControlEffect =
+  | 'enableFakeTimers'
+  | 'disableFakeTimers'
+  | 'spyDateClass'
+  | 'spyDateNow'
+  | 'spyPerformanceClass'
+  | 'spyPerformanceNow'
+  | 'stubGlobalDate'
+  | 'stubGlobalPerformance'
+  | 'unstubAllGlobals'
+  | 'restoreAllMocks'
+  | 'restoreAllSinon';
+
+interface ClockControlEvent {
+  readonly pos: number;
+  readonly effect: ClockControlEffect;
+}
+
+const COMPARISON_OPERATORS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.LessThanToken,
+  ts.SyntaxKind.LessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanToken,
+  ts.SyntaxKind.GreaterThanEqualsToken,
+  ts.SyntaxKind.EqualsEqualsToken,
+  ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken,
+]);
+
+const FAKE_TIMER_INSTALLERS = new Set(['FakeTimers', 'fakeTimers', 'lolex']);
+const CLOCK_SETUP_HOOKS = new Set(['beforeEach', 'beforeAll', 'before']);
+const CLOCK_CLEANUP_HOOKS = new Set(['afterEach', 'afterAll', 'after']);
+
+function emptyClockMockState(): ClockMockState {
+  return {
+    fakeTimers: false,
+    dateClassSpy: false,
+    dateClassStubGlobal: false,
+    dateNowSpy: false,
+    performanceClassSpy: false,
+    performanceStubGlobal: false,
+    performanceNowSpy: false,
+  };
+}
+
+function cloneClockMockState(state: ClockMockState): ClockMockState {
+  return { ...state };
+}
+
+function applyClockControlEffect(state: ClockMockState, effect: ClockControlEffect): void {
+  switch (effect) {
+    case 'enableFakeTimers':
+      state.fakeTimers = true;
+      break;
+    case 'disableFakeTimers':
+      state.fakeTimers = false;
+      break;
+    case 'spyDateClass':
+      state.dateClassSpy = true;
+      break;
+    case 'spyDateNow':
+      state.dateNowSpy = true;
+      break;
+    case 'spyPerformanceClass':
+      state.performanceClassSpy = true;
+      break;
+    case 'spyPerformanceNow':
+      state.performanceNowSpy = true;
+      break;
+    case 'stubGlobalDate':
+      state.dateClassStubGlobal = true;
+      break;
+    case 'stubGlobalPerformance':
+      state.performanceStubGlobal = true;
+      break;
+    case 'unstubAllGlobals':
+      state.dateClassStubGlobal = false;
+      state.performanceStubGlobal = false;
+      break;
+    case 'restoreAllMocks':
+      state.dateClassSpy = false;
+      state.dateNowSpy = false;
+      state.performanceClassSpy = false;
+      state.performanceNowSpy = false;
+      break;
+    case 'restoreAllSinon':
+      state.fakeTimers = false;
+      state.dateClassSpy = false;
+      state.dateNowSpy = false;
+      state.performanceClassSpy = false;
+      state.performanceNowSpy = false;
+      break;
+  }
+}
+
+function clockHookKindOf(call: ts.CallExpression): 'setup' | 'cleanup' | null {
+  const standard = hookNameOf(call);
+  if (standard !== null) {
+    return CLEANUP_HOOKS.has(standard) ? 'cleanup' : 'setup';
+  }
+  const callee = call.expression;
+  if (ts.isIdentifier(callee)) {
+    if (CLOCK_SETUP_HOOKS.has(callee.text)) return 'setup';
+    if (CLOCK_CLEANUP_HOOKS.has(callee.text)) return 'cleanup';
+  }
+  return null;
+}
+
+function classifyClockSpyCall(node: ts.CallExpression): ClockControlEffect | null {
+  if (isSpyOnCall(node, 'Date', 'now')) return 'spyDateNow';
+  if (isSpyOnCall(node, 'performance', 'now')) return 'spyPerformanceNow';
+  if (isSpyOnCall(node, 'Date')) return 'spyDateClass';
+  if (isSpyOnCall(node, 'performance')) return 'spyPerformanceClass';
+  return null;
+}
+
+function classifyClockControlCall(
+  node: ts.CallExpression,
+  fakeTimerVars: ReadonlySet<string>,
+): ClockControlEffect | null {
+  const spyEffect = classifyClockSpyCall(node);
+  if (spyEffect !== null) return spyEffect;
+
+  const callee = unwrapParens(node.expression);
+  if (ts.isIdentifier(callee)) {
+    if (callee.text === 'useFakeTimers' || callee.text === 'setSystemTime' || callee.text === 'setFixedTime') {
+      return 'enableFakeTimers';
+    }
+    if (callee.text === 'useRealTimers') {
+      return 'disableFakeTimers';
+    }
+    return null;
+  }
+
+  if (!ts.isPropertyAccessExpression(callee)) return null;
+
+  const method = callee.name.text;
+  const receiver = unwrapParens(callee.expression);
+
+  if (method === 'setSystemTime') {
+    return 'enableFakeTimers';
+  }
+
+  if (ts.isIdentifier(receiver)) {
+    const host = receiver.text;
+    if (TEST_FRAMEWORK_GLOBALS.has(host)) {
+      if (method === 'useFakeTimers') return 'enableFakeTimers';
+      if (method === 'useRealTimers') return 'disableFakeTimers';
+      if (method === 'restoreAllMocks') return 'restoreAllMocks';
+      if (host === 'vi' && method === 'unstubAllGlobals') return 'unstubAllGlobals';
+      if (host === 'vi' && method === 'stubGlobal') {
+        const firstArg = node.arguments[0];
+        if (firstArg && ts.isStringLiteralLike(firstArg)) {
+          if (firstArg.text === 'Date') return 'stubGlobalDate';
+          if (firstArg.text === 'performance') return 'stubGlobalPerformance';
+        }
+      }
+    } else if (host === 'sinon') {
+      if (method === 'useFakeTimers') return 'enableFakeTimers';
+      if (method === 'restore') return 'restoreAllSinon';
+    } else if (host === 'cy' && method === 'clock') {
+      return 'enableFakeTimers';
+    } else if (FAKE_TIMER_INSTALLERS.has(host) && method === 'install') {
+      return 'enableFakeTimers';
+    } else if (fakeTimerVars.has(host)) {
+      if (method === 'restore' || method === 'uninstall') return 'disableFakeTimers';
+    }
+  } else if (ts.isPropertyAccessExpression(receiver)) {
+    const subHost = receiver.name.text;
+    if (subHost === 'clock') {
+      if (method === 'install' || method === 'setFixedTime') return 'enableFakeTimers';
+      if (method === 'uninstall') return 'disableFakeTimers';
+    } else if (subHost === 'timers') {
+      if (method === 'enable' || method === 'setTime') return 'enableFakeTimers';
+      if (method === 'reset') return 'disableFakeTimers';
+    }
+  }
+
+  return null;
+}
+
+function maybeRecordFakeTimerVar(
+  node: ts.Node,
+  fakeTimerVars: Set<string>,
+): void {
+  let targetName: string | null = null;
+  let initExpr: ts.Expression | undefined;
+
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+    targetName = node.name.text;
+    initExpr = node.initializer;
+  } else if (
+    ts.isBinaryExpression(node) &&
+    node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+  ) {
+    const left = unwrapParens(node.left);
+    if (ts.isIdentifier(left)) {
+      targetName = left.text;
+      initExpr = node.right;
+    }
+  }
+
+  if (!targetName || !initExpr) return;
+  const unwrapped = unwrapTypeAndParens(initExpr);
+  if (!ts.isCallExpression(unwrapped)) return;
+  if (classifyClockControlCall(unwrapped, fakeTimerVars) === 'enableFakeTimers') {
+    fakeTimerVars.add(targetName);
+  }
+}
+
+function collectClockEvents(
+  root: ts.Node,
+  localHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+  fakeTimerVars: Set<string>,
+  mode: 'scope' | 'test',
+  visitedHelpers: Set<string> = new Set(),
+  fixedPos?: number,
+): ClockControlEvent[] {
+  const events: ClockControlEvent[] = [];
+
+  function visit(node: ts.Node): void {
+    maybeRecordFakeTimerVar(node, fakeTimerVars);
+
+    if (node !== root) {
+      if (ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+        if (mode === 'scope') {
+          const hookKind = clockHookKindOf(node);
+          if (hookKind === 'cleanup') return;
+          if (hookKind === 'setup') {
+            const arg = node.arguments[0];
+            if (arg && (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg))) {
+              events.push(
+                ...collectClockEvents(arg, localHelpers, fakeTimerVars, 'test', visitedHelpers, -1),
+              );
+            } else if (arg && ts.isIdentifier(arg)) {
+              const helperFn = localHelpers.get(arg.text);
+              if (helperFn && !visitedHelpers.has(arg.text)) {
+                const nextVisited = new Set(visitedHelpers);
+                nextVisited.add(arg.text);
+                events.push(
+                  ...collectClockEvents(
+                    helperFn,
+                    localHelpers,
+                    fakeTimerVars,
+                    'test',
+                    nextVisited,
+                    -1,
+                  ),
+                );
+              }
+            }
+            return;
+          }
+        }
+        if (isSuiteCall(node) || isTestCall(node)) return;
+      }
+
+      if (isFunctionWithBody(node)) {
+        if (mode === 'scope') return;
+        if (ts.isFunctionDeclaration(node) || ts.isVariableDeclaration(node.parent)) {
+          return;
+        }
+      }
+    }
+
+    if (ts.isCallExpression(node)) {
+      const pos = fixedPos ?? node.getStart();
+      const effect = classifyClockControlCall(node, fakeTimerVars);
+      if (effect !== null) {
+        events.push({ pos, effect });
+      } else if (ts.isIdentifier(node.expression)) {
+        const helperName = node.expression.text;
+        const helperFn = localHelpers.get(helperName);
+        if (helperFn && !visitedHelpers.has(helperName)) {
+          const nextVisited = new Set(visitedHelpers);
+          nextVisited.add(helperName);
+          events.push(
+            ...collectClockEvents(
+              helperFn,
+              localHelpers,
+              fakeTimerVars,
+              'test',
+              nextVisited,
+              pos,
+            ),
+          );
+        }
+      }
+    }
+
+    node.forEachChild(visit);
+  }
+
+  visit(root);
+  return events;
+}
+
+function isUnshadowedGlobalClockRef(
+  expr: ts.Expression,
+  targetName: 'Date' | 'performance',
+  shadowed: ReadonlySet<string>,
+): boolean {
+  const current = unwrapTypeAndParens(expr);
+  if (ts.isIdentifier(current)) {
+    return current.text === targetName && !shadowed.has(targetName);
+  }
+  if (
+    ts.isPropertyAccessExpression(current) &&
+    ts.isIdentifier(current.expression) &&
+    GLOBAL_TIMER_HOSTS.has(current.expression.text)
+  ) {
+    return current.name.text === targetName && !shadowed.has(current.expression.text);
+  }
+  return false;
+}
+
+function isClockApiProtected(api: ClockApiName, state: ClockMockState): boolean {
+  if (state.fakeTimers) return true;
+  if (api === 'Date.now()') {
+    return state.dateClassSpy || state.dateClassStubGlobal || state.dateNowSpy;
+  }
+  if (api === 'new Date()') {
+    return state.dateClassSpy || state.dateClassStubGlobal;
+  }
+  return state.performanceClassSpy || state.performanceStubGlobal || state.performanceNowSpy;
+}
+
+function findUnmockedClockApis(
+  root: ts.Node,
+  state: ClockMockState,
+  initialShadows: ReadonlySet<string>,
+): ClockApiName[] {
+  const apis = new Set<ClockApiName>();
+
+  function visit(node: ts.Node, shadowed: ReadonlySet<string>): void {
+    let nextShadows = shadowed;
+    if (node !== root) {
+      const localShadows = collectChildScopeShadows(node, false);
+      if (localShadows.size > 0) {
+        nextShadows = new Set([...shadowed, ...localShadows]);
+      }
+    }
+
+    if (ts.isCallExpression(node) && node.arguments.length === 0) {
+      const callee = unwrapTypeAndParens(node.expression);
+      if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'now') {
+        if (isUnshadowedGlobalClockRef(callee.expression, 'Date', nextShadows)) {
+          if (!isClockApiProtected('Date.now()', state)) {
+            apis.add('Date.now()');
+          }
+        } else if (isUnshadowedGlobalClockRef(callee.expression, 'performance', nextShadows)) {
+          if (!isClockApiProtected('performance.now()', state)) {
+            apis.add('performance.now()');
+          }
+        }
+      }
+    } else if (
+      ts.isNewExpression(node) &&
+      (!node.arguments || node.arguments.length === 0) &&
+      isUnshadowedGlobalClockRef(node.expression, 'Date', nextShadows)
+    ) {
+      if (!isClockApiProtected('new Date()', state)) {
+        apis.add('new Date()');
+      }
+    }
+
+    node.forEachChild((child) => visit(child, nextShadows));
+  }
+
+  visit(root, initialShadows);
+  return Array.from(apis);
+}
+
+function isComparisonExpression(node: ts.Node): node is ts.BinaryExpression {
+  return ts.isBinaryExpression(node) && COMPARISON_OPERATORS.has(node.operatorToken.kind);
+}
+
+function isBareAssertCall(node: ts.CallExpression): boolean {
+  if (!ts.isIdentifier(node.expression) || node.expression.text !== 'assert') {
+    return false;
+  }
+  if (node.parent && ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node) {
+    return false;
+  }
+  if (node.parent && ts.isCallExpression(node.parent) && node.parent.expression === node) {
+    return false;
+  }
+  return true;
+}
+
+function isCustomAssertionHelperCall(
+  node: ts.CallExpression,
+  assertionHelpers?: ReadonlySet<string>,
+): boolean {
+  if (!assertionHelpers || assertionHelpers.size === 0) return false;
+  const dotted = dottedCalleePath(node.expression);
+  return dotted !== null && assertionHelpers.has(dotted);
+}
+
+function isCypressAssertionCall(node: ts.CallExpression): boolean {
+  return (
+    ts.isPropertyAccessExpression(node.expression) &&
+    ASSERTION_METHODS.has(node.expression.name.text)
+  );
+}
+
+function formatMutableClockHint(apis: readonly ClockApiName[]): string {
+  if (apis.length === 1 && apis[0] === 'performance.now()') {
+    return 'Enable fake timers (jest.useFakeTimers() / vi.useFakeTimers()), stub performance.now(), or compare against deterministic elapsed fixtures.';
+  }
+  return 'Enable fake timers (e.g. jest.useFakeTimers() / vi.useFakeTimers() / setSystemTime(...)), spy on the clock API, or compare against a fixed Date/timestamp fixture.';
+}
+
+/**
+ * Flags unmocked wall-clock calls (`Date.now()`, `new Date()`,
+ * `performance.now()`) used directly inside assertions/expectations or
+ * comparisons within `it`/`test` blocks when no fake-timer setup exists in
+ * the test, enclosing suite, or setup hooks.
+ */
+export const mutableClockWithoutFakeTimers: Rule = (context) => {
+  const findings: Finding[] = [];
+
+  function evaluateStateAt(
+    baseState: ClockMockState,
+    events: readonly ClockControlEvent[],
+    targetPos: number,
+  ): ClockMockState {
+    const state = cloneClockMockState(baseState);
+    for (const ev of events) {
+      if (ev.pos >= targetPos) break;
+      applyClockControlEffect(state, ev.effect);
+    }
+    return state;
+  }
+
+  function inspectTest(
+    testNode: ts.CallExpression,
+    suiteState: ClockMockState,
+    inheritedHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+    inheritedFakeVars: ReadonlySet<string>,
+    inheritedShadows: ReadonlySet<string>,
+  ): void {
+    const testFn = testCallbackOf(testNode);
+    if (!testFn) return;
+
+    const testBody = testFn.body;
+    const localHelpers = ts.isBlock(testBody)
+      ? collectLocalFunctions(testBody.statements, inheritedHelpers)
+      : inheritedHelpers;
+    const testFakeVars = new Set(inheritedFakeVars);
+    const events = collectClockEvents(testBody, localHelpers, testFakeVars, 'test').sort(
+      (a, b) => a.pos - b.pos,
+    );
+    const title = titleOf(testNode);
+    const baseShadows = new Set([
+      ...inheritedShadows,
+      ...collectChildScopeShadows(testFn, false),
+    ]);
+
+    function recordFinding(
+      reportNode: ts.Node,
+      kind: 'Assertion' | 'Comparison',
+      apis: readonly ClockApiName[],
+    ): void {
+      findings.push(
+        finding(
+          context,
+          reportNode,
+          'mutable-clock-without-fake-timers',
+          'P2',
+          `${kind} in "${title}" reads mutable wall clock (${apis.join(', ')}) without fake timers.`,
+          formatMutableClockHint(apis),
+        ),
+      );
+    }
+
+    function visitExpressions(node: ts.Node, shadowed: ReadonlySet<string>): void {
+      if (node !== testBody && ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+        if (isTestCall(node) || isSuiteCall(node)) return;
+      }
+
+      let nextShadows = shadowed;
+      const localShadows = collectChildScopeShadows(node, false);
+      if (localShadows.size > 0) {
+        nextShadows = new Set([...shadowed, ...localShadows]);
+      }
+
+      if (ts.isCallExpression(node)) {
+        if (
+          isExpectOrAssertOuterCall(node) ||
+          isBareAssertCall(node) ||
+          isCustomAssertionHelperCall(node, context.assertionHelpers)
+        ) {
+          const activeState = evaluateStateAt(suiteState, events, node.getStart());
+          const apis = findUnmockedClockApis(node, activeState, nextShadows);
+          if (apis.length > 0) {
+            recordFinding(node, 'Assertion', apis);
+          }
+          return;
+        }
+
+        if (isCypressAssertionCall(node) && ts.isPropertyAccessExpression(node.expression)) {
+          const activeState = evaluateStateAt(suiteState, events, node.getStart());
+          const apiSet = new Set<ClockApiName>();
+          for (const arg of node.arguments) {
+            for (const api of findUnmockedClockApis(arg, activeState, nextShadows)) {
+              apiSet.add(api);
+            }
+          }
+          const receiver = unwrapParens(node.expression.expression);
+          const isCyWrap =
+            ts.isCallExpression(receiver) &&
+            ts.isPropertyAccessExpression(receiver.expression) &&
+            ts.isIdentifier(receiver.expression.expression) &&
+            receiver.expression.expression.text === 'cy' &&
+            receiver.expression.name.text === 'wrap';
+          if (isCyWrap) {
+            for (const arg of receiver.arguments) {
+              for (const api of findUnmockedClockApis(arg, activeState, nextShadows)) {
+                apiSet.add(api);
+              }
+            }
+          }
+          if (apiSet.size > 0) {
+            recordFinding(node, 'Assertion', Array.from(apiSet));
+          }
+          if (!isCyWrap) {
+            visitExpressions(node.expression.expression, nextShadows);
+          }
+          return;
+        }
+      }
+
+      if (isComparisonExpression(node)) {
+        const activeState = evaluateStateAt(suiteState, events, node.getStart());
+        const apis = findUnmockedClockApis(node, activeState, nextShadows);
+        if (apis.length > 0) {
+          recordFinding(node, 'Comparison', apis);
+        }
+        return;
+      }
+
+      node.forEachChild((child) => visitExpressions(child, nextShadows));
+    }
+
+    visitExpressions(testBody, baseShadows);
+  }
+
+  function inspectScope(
+    scopeRoot: ts.SourceFile | ts.Block,
+    inheritedState: ClockMockState,
+    inheritedHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+    inheritedFakeVars: ReadonlySet<string>,
+    inheritedShadows: ReadonlySet<string>,
+  ): void {
+    const localHelpers = collectLocalFunctions(scopeRoot.statements, inheritedHelpers);
+    const scopeFakeVars = new Set(inheritedFakeVars);
+    const scopeEvents = collectClockEvents(scopeRoot, localHelpers, scopeFakeVars, 'scope').sort(
+      (a, b) => a.pos - b.pos,
+    );
+    const scopeState = cloneClockMockState(inheritedState);
+    for (const ev of scopeEvents) {
+      applyClockControlEffect(scopeState, ev.effect);
+    }
+
+    const scopeShadows = new Set(inheritedShadows);
+    for (const stmt of scopeRoot.statements) {
+      if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          collectBindingNames(decl.name, scopeShadows);
+        }
+      } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
+        scopeShadows.add(stmt.name.text);
+      }
+    }
+
+    function visit(node: ts.Node): void {
+      if (node !== scopeRoot && ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+        if (clockHookKindOf(node) !== null) return;
+        if (isSuiteCall(node)) {
+          const suiteBody = bodyOf(node);
+          if (suiteBody && ts.isBlock(suiteBody)) {
+            inspectScope(suiteBody, scopeState, localHelpers, scopeFakeVars, scopeShadows);
+          }
+          return;
+        }
+        if (isTestCall(node)) {
+          inspectTest(node, scopeState, localHelpers, scopeFakeVars, scopeShadows);
+          return;
+        }
+      }
+      node.forEachChild(visit);
+    }
+
+    visit(scopeRoot);
+  }
+
+  inspectScope(context.source, emptyClockMockState(), new Map(), new Set(), new Set());
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
@@ -3602,6 +4215,7 @@ export const RULE_CATALOG: readonly RuleDescriptor[] = [
   { id: 'async-test-with-done-callback', severity: 'P1', rule: asyncTestWithDoneCallback },
   { id: 'weak-mock-call-assertion', severity: 'P2', rule: weakMockCallAssertion },
   { id: 'early-return-before-assertion', severity: 'P1', rule: earlyReturnBeforeAssertion },
+  { id: 'mutable-clock-without-fake-timers', severity: 'P2', rule: mutableClockWithoutFakeTimers },
 ];
 
 export function getRuleById(id: string): Rule | undefined {
