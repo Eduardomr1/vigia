@@ -51,6 +51,7 @@ export {
   assertionInCatch,
   asyncCallbackInSyncIterator,
   asyncTestWithDoneCallback,
+  broadErrorAssertion,
   conditionalAssertion,
   duplicateTestTitle,
   earlyReturnBeforeAssertion,

@@ -4,6 +4,7 @@ import {
   assertionInCatch,
   asyncCallbackInSyncIterator,
   asyncTestWithDoneCallback,
+  broadErrorAssertion,
   conditionalAssertion,
   duplicateTestTitle,
   earlyReturnBeforeAssertion,
@@ -3950,13 +3951,89 @@ describe('mutableClockWithoutFakeTimers', () => {
   });
 });
 
+describe('broadErrorAssertion', () => {
+  describe('positive cases', () => {
+    it('flags zero-argument toThrow, toThrowError, and rejects variants', () => {
+      const result = findings(
+        `it('checks broad throw matchers', async () => {
+           expect(() => parsePayload('')).toThrow();
+           expect(() => parsePayload('')).toThrowError();
+           await expect(fetchOrder()).rejects.toThrow();
+           await expect(fetchOrder()).rejects.toThrowError();
+           expect.soft(() => validate()).toThrow();
+         });`,
+        [broadErrorAssertion],
+      );
+
+      expect(result).toHaveLength(5);
+      expect(result.every((f) => f.rule === 'broad-error-assertion')).toBe(true);
+      expect(result.every((f) => f.severity === 'P2')).toBe(true);
+      expect(result[0]?.message).toContain('expect(...).toThrow()');
+      expect(result[1]?.message).toContain('expect(...).toThrowError()');
+      expect(result[2]?.message).toContain('expect(...).rejects.toThrow()');
+      expect(result[3]?.message).toContain('expect(...).rejects.toThrowError()');
+      expect(result[0]?.hint).toContain('.toThrow(MyError)');
+    });
+
+    it('flags single-argument assert.throws, assert.rejects, and assert.strict variants', () => {
+      const result = findings(
+        `it('checks broad node/chai assert calls', async () => {
+           assert.throws(() => parseConfig('{'));
+           await assert.rejects(loadRemote());
+           assert.strict.throws(() => decodeToken('bad'));
+           await assert.strict.rejects(connectDb());
+         });`,
+        [broadErrorAssertion],
+      );
+
+      expect(result).toHaveLength(4);
+      expect(result.every((f) => f.rule === 'broad-error-assertion')).toBe(true);
+      expect(result.every((f) => f.severity === 'P2')).toBe(true);
+      expect(result[0]?.message).toContain('assert.throws(...)');
+      expect(result[1]?.message).toContain('assert.rejects(...)');
+      expect(result[2]?.message).toContain('assert.strict.throws(...)');
+      expect(result[3]?.message).toContain('assert.strict.rejects(...)');
+    });
+  });
+
+  describe('safe patterns (no false positives)', () => {
+    it('accepts constrained error matchers and negated .not.toThrow() / .not.toThrowError()', () => {
+      expect(
+        findings(
+          `it('verifies specific errors and non-throwing behavior', async () => {
+             expect(() => parsePayload('')).toThrow(SyntaxError);
+             expect(() => parsePayload('')).toThrow('empty payload');
+             expect(() => parsePayload('')).toThrow(/empty/i);
+             expect(() => parsePayload('')).toThrowError(new Error('empty'));
+             await expect(fetchOrder()).rejects.toThrow(/timeout/);
+             await expect(fetchOrder()).rejects.toThrowError(NetworkError);
+
+             expect(() => safeFn()).not.toThrow();
+             expect(() => safeFn()).not.toThrowError();
+             await expect(safeAsync()).rejects.not.toThrow();
+             await expect(safeAsync()).rejects.not.toThrowError();
+
+             assert.throws(() => parseConfig('{'), SyntaxError);
+             assert.throws(() => parseConfig('{'), /unexpected/i);
+             await assert.rejects(loadRemote(), { code: 'ECONNREFUSED' });
+             assert.doesNotThrow(() => safeFn());
+             await assert.doesNotReject(safeAsync());
+             customObj.throws(() => safeFn());
+           });`,
+          [broadErrorAssertion],
+        ),
+      ).toEqual([]);
+    });
+  });
+});
+
 describe('RULE_CATALOG & getRuleById', () => {
-  it('registers all 26 AST rules with unique IDs aligned with rules array', () => {
-    expect(RULE_CATALOG).toHaveLength(26);
-    expect(rules).toHaveLength(26);
+  it('registers all 27 AST rules with unique IDs aligned with rules array', () => {
+    expect(RULE_CATALOG).toHaveLength(27);
+    expect(rules).toHaveLength(27);
 
     const ids = RULE_CATALOG.map((entry) => entry.id);
-    expect(new Set(ids).size).toBe(26);
+    expect(new Set(ids).size).toBe(27);
     expect(RULE_CATALOG.map((entry) => entry.rule)).toEqual(rules);
   });
 
@@ -3970,6 +4047,7 @@ describe('RULE_CATALOG & getRuleById', () => {
     expect(getRuleById('early-return-before-assertion')).toBe(earlyReturnBeforeAssertion);
     expect(getRuleById('mutable-clock-without-fake-timers')).toBe(mutableClockWithoutFakeTimers);
     expect(getRuleById('unawaited-testing-library-async')).toBe(unawaitedTestingLibraryAsync);
+    expect(getRuleById('broad-error-assertion')).toBe(broadErrorAssertion);
     expect(getRuleById('no-assertion')).toBe(noAssertion);
     expect(getRuleById('non-existent-rule')).toBeUndefined();
   });

@@ -4295,6 +4295,98 @@ export const unawaitedTestingLibraryAsync: Rule = (context) => {
   return findings;
 };
 
+const THROW_MATCHERS = new Set(['toThrow', 'toThrowError']);
+const ASSERT_THROW_METHODS = new Set(['throws', 'rejects']);
+
+interface ParsedBroadErrorAssertion {
+  readonly label: string;
+  readonly isAssert: boolean;
+}
+
+function isAssertReceiver(expr: ts.Expression): boolean {
+  const unwrapped = unwrapParens(expr);
+  if (ts.isIdentifier(unwrapped)) {
+    return unwrapped.text === 'assert';
+  }
+  return (
+    ts.isPropertyAccessExpression(unwrapped) &&
+    ts.isIdentifier(unwrapped.expression) &&
+    unwrapped.expression.text === 'assert' &&
+    unwrapped.name.text === 'strict'
+  );
+}
+
+function parseBroadErrorAssertion(node: ts.CallExpression): ParsedBroadErrorAssertion | null {
+  if (!ts.isPropertyAccessExpression(node.expression)) return null;
+
+  const method = node.expression.name.text;
+  const receiver = node.expression.expression;
+
+  if (ASSERT_THROW_METHODS.has(method) && isAssertReceiver(receiver)) {
+    if (node.arguments.length !== 1) return null;
+    const prefix = ts.isPropertyAccessExpression(unwrapParens(receiver)) ? 'assert.strict' : 'assert';
+    return {
+      label: `${prefix}.${method}(...)`,
+      isAssert: true,
+    };
+  }
+
+  if (!THROW_MATCHERS.has(method) || node.arguments.length !== 0) return null;
+
+  let current: ts.Expression = receiver;
+  let hasNot = false;
+  let hasRejects = false;
+
+  while (ts.isPropertyAccessExpression(current)) {
+    const modifier = current.name.text;
+    if (modifier === 'not') {
+      hasNot = true;
+    } else if (modifier === 'rejects') {
+      hasRejects = true;
+    } else {
+      return null;
+    }
+    current = current.expression;
+  }
+
+  if (hasNot) return null;
+  if (!ts.isCallExpression(current) || calleeName(current.expression) !== 'expect') {
+    return null;
+  }
+
+  const label = hasRejects ? `expect(...).rejects.${method}()` : `expect(...).${method}()`;
+  return { label, isAssert: false };
+}
+
+/**
+ * Flags overly broad error assertions (`expect(...).toThrow()`,
+ * `expect(...).toThrowError()`, `expect(...).rejects.toThrow()`,
+ * `expect(...).rejects.toThrowError()`, `assert.throws(fn)`, `assert.rejects(p)`)
+ * that do not constrain the expected error class, message, or pattern.
+ */
+export const broadErrorAssertion: Rule = (context) => {
+  const findings: Finding[] = [];
+
+  walk(context.source, (node) => {
+    if (!ts.isCallExpression(node)) return;
+
+    const parsed = parseBroadErrorAssertion(node);
+    if (!parsed) return;
+
+    const message = parsed.isAssert
+      ? `Broad error assertion: ${parsed.label} without an error matcher accepts any thrown error or rejection.`
+      : `Broad error assertion: ${parsed.label} with no arguments matches any error, including unexpected TypeError/ReferenceError.`;
+
+    const hint = parsed.isAssert
+      ? 'Pass a second argument specifying the expected error class, RegExp, object, or validator predicate (e.g. assert.throws(fn, /expected/)).'
+      : 'Pass an expected error class, message string, or RegExp (e.g. .toThrow(MyError) or .toThrow(/expected message/)).';
+
+    findings.push(finding(context, node, 'broad-error-assertion', 'P2', message, hint));
+  });
+
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
@@ -4328,6 +4420,7 @@ export const RULE_CATALOG: readonly RuleDescriptor[] = [
   { id: 'early-return-before-assertion', severity: 'P1', rule: earlyReturnBeforeAssertion },
   { id: 'mutable-clock-without-fake-timers', severity: 'P2', rule: mutableClockWithoutFakeTimers },
   { id: 'unawaited-testing-library-async', severity: 'P1', rule: unawaitedTestingLibraryAsync },
+  { id: 'broad-error-assertion', severity: 'P2', rule: broadErrorAssertion },
 ];
 
 export function getRuleById(id: string): Rule | undefined {
