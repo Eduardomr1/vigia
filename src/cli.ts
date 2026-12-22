@@ -10,6 +10,7 @@
  *   vigia --format sarif       emits OASIS SARIF v2.1.0 for GitHub Code Scanning
  *   vigia -o results.sarif     redirects output to a file
  *   vigia --fail-on p2         fails on P1 or P2 findings (default: p1)
+ *   vigia --max-findings N     fails if total findings exceed N (even when below fail-on)
  *   vigia --quiet              P1-only gate: suppresses P2/P3 findings and exits 1 only on P1
  *   vigia --list-rules         lists all registered AST rules (text, markdown, or json)
  *   vigia --config <file>      loads explicit .vigiarc.json / vigia.config.json
@@ -49,6 +50,7 @@ export interface Args {
   readonly sourceRoot?: string;
   readonly output?: string;
   readonly failOn?: FailOnSeverity;
+  readonly maxFindings?: number;
   readonly listRules: boolean;
   readonly quiet: boolean;
   readonly configPath?: string;
@@ -74,7 +76,21 @@ export function resolveFailOn(raw?: string): FailOnSeverity {
   return 'P1';
 }
 
-export function shouldFail(findings: readonly Finding[], failOn: FailOnSeverity = 'P1'): boolean {
+export function resolveMaxFindings(raw?: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  return Number(trimmed);
+}
+
+export function shouldFail(
+  findings: readonly Finding[],
+  failOn: FailOnSeverity = 'P1',
+  maxFindings?: number,
+): boolean {
+  if (maxFindings !== undefined && findings.length > maxFindings) {
+    return true;
+  }
   const counts = countBySeverity(findings);
   if (failOn === 'P3') {
     return counts.P1 > 0 || counts.P2 > 0 || counts.P3 > 0;
@@ -104,6 +120,7 @@ export function parseArgs(argv: readonly string[]): Args {
   let sourceRoot: string | undefined;
   let output: string | undefined;
   let failOn: FailOnSeverity | undefined;
+  let maxFindings: number | undefined;
   let listRules = false;
   let quiet = false;
   let configPath: string | undefined;
@@ -305,6 +322,22 @@ export function parseArgs(argv: readonly string[]): Args {
       continue;
     }
 
+    if (arg === '--max-findings') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        maxFindings = resolveMaxFindings(next);
+        i += 1;
+      }
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--max-findings=')) {
+      maxFindings = resolveMaxFindings(arg.slice('--max-findings='.length));
+      collectingFiles = false;
+      continue;
+    }
+
     if (arg === '--output' || arg === '-o') {
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith('-')) {
@@ -370,6 +403,7 @@ export function parseArgs(argv: readonly string[]): Args {
     ...(sourceRoot ? { sourceRoot } : {}),
     ...(output ? { output } : {}),
     ...(failOn ? { failOn } : {}),
+    ...(maxFindings !== undefined ? { maxFindings } : {}),
     ...(configPath ? { configPath } : {}),
     ...(baselinePath ? { baselinePath } : {}),
   };
@@ -423,6 +457,7 @@ export function runCli(
     sourceRoot,
     output,
     failOn,
+    maxFindings,
     listRules,
     quiet,
     configPath,
@@ -462,6 +497,7 @@ export function runCli(
   );
   const effectiveQuiet = quiet || (cfg.quiet ?? false);
   const effectiveFailOn = effectiveQuiet ? 'P1' : (failOn ?? cfg.failOn ?? 'P1');
+  const effectiveMaxFindings = maxFindings ?? cfg.maxFindings;
   const baseDir = loadedConfig.configPath ? path.dirname(loadedConfig.configPath) : root;
 
   const policy = resolveRulePolicy(cfg, { disableRules, enableRules, onlyRules });
@@ -541,7 +577,7 @@ export function runCli(
 
   emitCliOutput(outputText, output, writeStdout);
 
-  const exitCode = shouldFail(result.findings, effectiveFailOn) ? 1 : 0;
+  const exitCode = shouldFail(result.findings, effectiveFailOn, effectiveMaxFindings) ? 1 : 0;
   return {
     exitCode,
     outputText,

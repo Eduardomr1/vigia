@@ -19,6 +19,7 @@ export interface VigiaConfig {
   readonly assertionHelpers?: readonly string[];
   readonly sourceRoot?: string;
   readonly failOn?: Severity;
+  readonly maxFindings?: number;
   readonly quiet?: boolean;
   readonly baseline?: string;
 }
@@ -143,6 +144,18 @@ export function validateConfig(raw: unknown, origin = 'config'): VigiaConfig {
     failOn = sev;
   }
 
+  let maxFindings: number | undefined;
+  if (raw.maxFindings !== undefined) {
+    if (
+      typeof raw.maxFindings !== 'number' ||
+      !Number.isInteger(raw.maxFindings) ||
+      raw.maxFindings < 0
+    ) {
+      throw new VigiaConfigError(`"maxFindings" in ${origin} must be a non-negative integer.`);
+    }
+    maxFindings = raw.maxFindings;
+  }
+
   let quiet: boolean | undefined;
   if (raw.quiet !== undefined) {
     if (typeof raw.quiet !== 'boolean') {
@@ -165,6 +178,7 @@ export function validateConfig(raw: unknown, origin = 'config'): VigiaConfig {
     ...(assertionHelpers !== undefined ? { assertionHelpers } : {}),
     ...(sourceRoot !== undefined ? { sourceRoot } : {}),
     ...(failOn !== undefined ? { failOn } : {}),
+    ...(maxFindings !== undefined ? { maxFindings } : {}),
     ...(quiet !== undefined ? { quiet } : {}),
     ...(baseline !== undefined ? { baseline } : {}),
   };
