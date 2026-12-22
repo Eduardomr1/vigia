@@ -581,4 +581,30 @@ describe('CLI integration: codeframes, --list-rules, and --quiet', () => {
     };
     expect(parsedWithCli.findings.map((f) => f.rule)).toEqual(['early-return-before-assertion']);
   });
+
+  it('enforces maxFindings budget from --max-findings and .vigiarc.json', () => {
+    write(
+      'skipped.test.ts',
+      [
+        "describe('budget', () => {",
+        "  it.skip('first', () => { expect(1).toBe(1); });",
+        "  it.skip('second', () => { expect(2).toBe(2); });",
+        '});',
+      ].join('\n'),
+    );
+
+    const withinBudget = runCli([dir, '--max-findings', '2', '--format', 'json'], {
+      writeStdout: false,
+    });
+    expect(withinBudget.exitCode).toBe(0);
+
+    const exceededBudget = runCli([dir, '--max-findings=1', '--format', 'json'], {
+      writeStdout: false,
+    });
+    expect(exceededBudget.exitCode).toBe(1);
+
+    write('.vigiarc.json', JSON.stringify({ maxFindings: 1 }));
+    const configBudget = runCli([dir, '--format', 'json'], { writeStdout: false });
+    expect(configBudget.exitCode).toBe(1);
+  });
 });

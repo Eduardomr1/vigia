@@ -29,6 +29,7 @@ describe('validateConfig', () => {
       assertionHelpers: ['assertValidOrder', 'testUtils.verifyPayload'],
       sourceRoot: 'src',
       failOn: 'p2',
+      maxFindings: 5,
       quiet: true,
       baseline: '.vigia-baseline.json',
     });
@@ -45,6 +46,7 @@ describe('validateConfig', () => {
       assertionHelpers: ['assertValidOrder', 'testUtils.verifyPayload'],
       sourceRoot: 'src',
       failOn: 'P2',
+      maxFindings: 5,
       quiet: true,
       baseline: '.vigia-baseline.json',
     });
@@ -62,6 +64,8 @@ describe('validateConfig', () => {
     expect(() => validateConfig({ assertionHelpers: ['   '] })).toThrow(VigiaConfigError);
     expect(() => validateConfig({ sourceRoot: '' })).toThrow(VigiaConfigError);
     expect(() => validateConfig({ failOn: 'P9' })).toThrow(VigiaConfigError);
+    expect(() => validateConfig({ maxFindings: -1 })).toThrow(VigiaConfigError);
+    expect(() => validateConfig({ maxFindings: 1.5 })).toThrow(VigiaConfigError);
     expect(() => validateConfig({ quiet: 'yes' })).toThrow(VigiaConfigError);
     expect(() => validateConfig({ baseline: '' })).toThrow(VigiaConfigError);
   });
