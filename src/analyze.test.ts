@@ -587,8 +587,8 @@ describe('CLI integration: codeframes, --list-rules, and --quiet', () => {
       'skipped.test.ts',
       [
         "describe('budget', () => {",
-        "  it.skip('first', () => { expect(1).toBe(1); });",
-        "  it.skip('second', () => { expect(2).toBe(2); });",
+        "  it.skip('first', () => { expect(compute(1)).toBe(1); });",
+        "  it.skip('second', () => { expect(compute(2)).toBe(2); });",
         '});',
       ].join('\n'),
     );
