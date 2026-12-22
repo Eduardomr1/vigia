@@ -24,6 +24,7 @@ import {
   skippedTest,
   swallowedAssertionError,
   tautology,
+  unawaitedTestingLibraryAsync,
   uninvokedMatcher,
   unreturnedPromiseAssertion,
   vacuousAssertion,
@@ -3911,15 +3912,51 @@ describe('mutableClockWithoutFakeTimers', () => {
       ).toEqual([]);
     });
   });
+
+  describe('unawaitedTestingLibraryAsync', () => {
+    it('flags unawaited waitFor, waitForElementToBeRemoved, and unawaited findBy* queries in expect()', () => {
+      const result = findings(
+        `it('forgets await on Testing Library async utilities', async () => {
+           waitFor(() => expect(saveSpy).toHaveBeenCalled());
+           waitForElementToBeRemoved(() => screen.queryByText('Loading'));
+           expect(screen.findByText('Saved')).toBeTruthy();
+           expect(findAllByRole('row')).toHaveLength(2);
+         });`,
+        [unawaitedTestingLibraryAsync],
+      );
+
+      expect(result).toHaveLength(4);
+      expect(result.every((f) => f.rule === 'unawaited-testing-library-async')).toBe(true);
+      expect(result.every((f) => f.severity === 'P1')).toBe(true);
+    });
+
+    it('accepts awaited waitFor, returned waitFor, awaited findBy*, and .resolves/.rejects chains', () => {
+      expect(
+        findings(
+          `it('properly awaits Testing Library async calls', async () => {
+             await waitFor(() => expect(saveSpy).toHaveBeenCalled());
+             await waitForElementToBeRemoved(() => screen.queryByText('Loading'));
+             expect(await screen.findByText('Saved')).toBeInTheDocument();
+             await expect(screen.findByRole('alert')).resolves.toBeVisible();
+           });
+
+           it('returns waitFor promise in synchronous test', () => {
+             return waitFor(() => expect(doneSpy).toHaveBeenCalled());
+           });`,
+          [unawaitedTestingLibraryAsync],
+        ),
+      ).toEqual([]);
+    });
+  });
 });
 
 describe('RULE_CATALOG & getRuleById', () => {
-  it('registers all 25 AST rules with unique IDs aligned with rules array', () => {
-    expect(RULE_CATALOG).toHaveLength(25);
-    expect(rules).toHaveLength(25);
+  it('registers all 26 AST rules with unique IDs aligned with rules array', () => {
+    expect(RULE_CATALOG).toHaveLength(26);
+    expect(rules).toHaveLength(26);
 
     const ids = RULE_CATALOG.map((entry) => entry.id);
-    expect(new Set(ids).size).toBe(25);
+    expect(new Set(ids).size).toBe(26);
     expect(RULE_CATALOG.map((entry) => entry.rule)).toEqual(rules);
   });
 
@@ -3932,6 +3969,7 @@ describe('RULE_CATALOG & getRuleById', () => {
     expect(getRuleById('weak-mock-call-assertion')).toBe(weakMockCallAssertion);
     expect(getRuleById('early-return-before-assertion')).toBe(earlyReturnBeforeAssertion);
     expect(getRuleById('mutable-clock-without-fake-timers')).toBe(mutableClockWithoutFakeTimers);
+    expect(getRuleById('unawaited-testing-library-async')).toBe(unawaitedTestingLibraryAsync);
     expect(getRuleById('no-assertion')).toBe(noAssertion);
     expect(getRuleById('non-existent-rule')).toBeUndefined();
   });
