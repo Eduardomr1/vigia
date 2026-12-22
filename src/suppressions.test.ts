@@ -247,4 +247,17 @@ describe('applySuppressions', () => {
     expect(findings.filter((f) => f.rule === 'early-return-before-assertion')).toHaveLength(0);
     expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
   });
+
+  it('suppresses unawaited-testing-library-async with valid justification', () => {
+    const code = `
+      it('fires background waitFor intentionally', () => {
+        // vigia-ignore-next-line unawaited-testing-library-async -- intentional fire-and-forget flush
+        waitFor(() => expect(flushed).toBe(true));
+        expect(ready).toBe(true);
+      });
+    `;
+    const findings = analyzeSource('test.spec.ts', code);
+    expect(findings.filter((f) => f.rule === 'unawaited-testing-library-async')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
+  });
 });

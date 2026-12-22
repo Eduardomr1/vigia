@@ -716,6 +716,34 @@ describe('CLI --format sarif and output options (-o, --output)', () => {
       expect(driverRules[0]?.shortDescription.text).not.toContain('Test quality rule:');
       expect(parsed.runs[0]?.results).toHaveLength(2);
     });
+
+    it('serializes unawaited-testing-library-async with OASIS SARIF v2.1.0 schema compliance', () => {
+      const fixtureFile = path.join(tmpDir, 'tl-async.test.ts');
+      fs.writeFileSync(
+        fixtureFile,
+        `describe('testing library async', () => {
+          it('forgets await on waitFor and findByText', async () => {
+            waitFor(() => expect(ready).toBe(true));
+            expect(screen.findByText('Done')).toBeTruthy();
+          });
+        });`,
+        'utf8',
+      );
+
+      const cliResult = runCli(
+        ['--files', fixtureFile, '--only-rules', 'unawaited-testing-library-async', '--format', 'sarif'],
+        { writeStdout: false },
+      );
+      expect(cliResult.exitCode).toBe(1);
+
+      const parsed = JSON.parse(cliResult.outputText) as SarifLog;
+      expect(validateSarifCompliance(parsed).valid).toBe(true);
+      const driverRules = parsed.runs[0]?.tool.driver.rules ?? [];
+      expect(driverRules).toHaveLength(1);
+      expect(driverRules[0]?.id).toBe('unawaited-testing-library-async');
+      expect(driverRules[0]?.defaultConfiguration.level).toBe('error');
+      expect(parsed.runs[0]?.results).toHaveLength(2);
+    });
   });
 });
 
