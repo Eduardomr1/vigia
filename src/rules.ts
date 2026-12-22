@@ -4184,6 +4184,117 @@ export const mutableClockWithoutFakeTimers: Rule = (context) => {
   return findings;
 };
 
+const TESTING_LIBRARY_WAIT_HELPERS = new Set(['waitFor', 'waitForElementToBeRemoved']);
+const TESTING_LIBRARY_ASYNC_QUERY_REGEX =
+  /^find(?:All)?By(?:Text|Role|LabelText|PlaceholderText|AltText|Title|DisplayValue|TestId)$/;
+
+function testingLibraryWaitHelperName(expr: ts.Expression): string | null {
+  const unwrapped = unwrapParens(expr);
+  if (ts.isIdentifier(unwrapped) && TESTING_LIBRARY_WAIT_HELPERS.has(unwrapped.text)) {
+    return unwrapped.text;
+  }
+  if (
+    ts.isPropertyAccessExpression(unwrapped) &&
+    TESTING_LIBRARY_WAIT_HELPERS.has(unwrapped.name.text)
+  ) {
+    return unwrapped.name.text;
+  }
+  return null;
+}
+
+function testingLibraryAsyncQueryName(expr: ts.Expression): string | null {
+  const unwrapped = unwrapParens(expr);
+  if (!ts.isCallExpression(unwrapped)) return null;
+  const callee = unwrapped.expression;
+  if (ts.isIdentifier(callee) && TESTING_LIBRARY_ASYNC_QUERY_REGEX.test(callee.text)) {
+    return callee.text;
+  }
+  if (
+    ts.isPropertyAccessExpression(callee) &&
+    TESTING_LIBRARY_ASYNC_QUERY_REGEX.test(callee.name.text)
+  ) {
+    return callee.name.text;
+  }
+  return null;
+}
+
+/**
+ * Flags unawaited Testing Library async utilities (`waitFor`, `waitForElementToBeRemoved`)
+ * and unawaited `findBy*` / `findAllBy*` queries passed directly into `expect(...)` without
+ * `await` or `.resolves`/`.rejects`.
+ */
+export const unawaitedTestingLibraryAsync: Rule = (context) => {
+  const findings: Finding[] = [];
+
+  walk(context.source, (node) => {
+    if (!isTestCall(node) || isCurriedCallPrefix(node)) return;
+    const body = bodyOf(node);
+    if (!body) return;
+
+    walk(body, (inner) => {
+      if (ts.isExpressionStatement(inner)) {
+        const expr = unwrapParens(inner.expression);
+        if (ts.isCallExpression(expr)) {
+          const waitName = testingLibraryWaitHelperName(expr.expression);
+          if (waitName !== null) {
+            findings.push(
+              finding(
+                context,
+                inner,
+                'unawaited-testing-library-async',
+                'P1',
+                `${waitName}(...) called without await or return: the test completes before async retries finish.`,
+                `Prefix with await (${waitName} returns a Promise) or return it from the test.`,
+              ),
+            );
+          }
+        }
+        return;
+      }
+
+      if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression)) {
+        const matcher = inner.expression.name.text;
+        if (matcher === 'resolves' || matcher === 'rejects') return;
+
+        let current: ts.Expression = inner.expression.expression;
+        let hasPromiseModifier = false;
+        while (ts.isPropertyAccessExpression(current)) {
+          const prop = current.name.text;
+          if (prop === 'resolves' || prop === 'rejects') {
+            hasPromiseModifier = true;
+            break;
+          }
+          current = current.expression;
+        }
+        if (hasPromiseModifier) return;
+
+        if (!ts.isCallExpression(current) || calleeName(current.expression) !== 'expect') return;
+        const subject = current.arguments[0];
+        if (!subject) return;
+
+        const unwrappedSubject = unwrapParens(subject);
+        if (ts.isAwaitExpression(unwrappedSubject)) return;
+
+        const queryName = testingLibraryAsyncQueryName(unwrappedSubject);
+        if (queryName !== null) {
+          findings.push(
+            finding(
+              context,
+              current,
+              'unawaited-testing-library-async',
+              'P1',
+              `expect(${queryName}(...)) receives an unawaited Promise instead of a resolved DOM element.`,
+              `Await the query (expect(await ${queryName}(...))) or chain .resolves/.rejects.`,
+            ),
+          );
+        }
+      }
+    });
+  });
+
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
