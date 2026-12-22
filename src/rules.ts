@@ -4327,6 +4327,7 @@ export const RULE_CATALOG: readonly RuleDescriptor[] = [
   { id: 'weak-mock-call-assertion', severity: 'P2', rule: weakMockCallAssertion },
   { id: 'early-return-before-assertion', severity: 'P1', rule: earlyReturnBeforeAssertion },
   { id: 'mutable-clock-without-fake-timers', severity: 'P2', rule: mutableClockWithoutFakeTimers },
+  { id: 'unawaited-testing-library-async', severity: 'P1', rule: unawaitedTestingLibraryAsync },
 ];
 
 export function getRuleById(id: string): Rule | undefined {

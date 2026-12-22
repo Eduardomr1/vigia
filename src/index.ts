@@ -71,6 +71,7 @@ export {
   skippedTest,
   swallowedAssertionError,
   tautology,
+  unawaitedTestingLibraryAsync,
   uninvokedMatcher,
   unreturnedPromiseAssertion,
   vacuousAssertion,
