@@ -1,3 +1,4 @@
+import { uncleanedGlobalEnvMutation as exportedUncleanedGlobalEnvMutation } from './index';
 import { analyzeSource } from './analyze';
 import {
   RULE_CATALOG,
@@ -27,6 +28,7 @@ import {
   swallowedAssertionError,
   tautology,
   unawaitedTestingLibraryAsync,
+  uncleanedGlobalEnvMutation,
   uninvokedMatcher,
   unreturnedPromiseAssertion,
   unverifiedLoopAssertion,
@@ -4443,13 +4445,454 @@ describe('spyNotRestored', () => {
   });
 });
 
+describe('uncleanedGlobalEnvMutation', () => {
+  describe('positive cases', () => {
+    it('flags uncleaned process.env mutations via assignment, delete, Object.assign, defineProperty, and Reflect', () => {
+      const code = [
+        "describe('env leaks', () => {",
+        "  it('assigns and deletes process.env directly', () => {",
+        "    process.env.NODE_ENV = 'production';",
+        "    process.env['API_URL'] ??= 'http://localhost';",
+        '    delete process.env.SECRET_TOKEN;',
+        "    (process.env as Record<string, string>).EXTRA = '1';",
+        "    globalThis.process.env.REGION = 'us-east';",
+        '    expect(process.env.NODE_ENV).toBe("production");',
+        '  });',
+        '',
+        "  it.each(['a'])('mutates via Object and Reflect helpers (%s)', (k) => {",
+        "    Object.assign(process.env, { FOO: k, BAR: '2' });",
+        '    Object.assign(process.env, dynamicVars);',
+        "    Object.defineProperty(process.env, 'BAZ', { value: '3' });",
+        "    Object.defineProperties(process.env, { QUX: { value: '4' } });",
+        "    Reflect.set(process.env, 'REF_KEY', '5');",
+        "    Reflect.deleteProperty(process.env, 'OLD_KEY');",
+        "    process.env = { ...process.env, OVERRIDE: '6' };",
+        '    expect(process.env.FOO).toBe(k);',
+        '  });',
+        '});',
+      ].join('\n');
+
+      const result = findings(code, [uncleanedGlobalEnvMutation]);
+
+      expect(result).toHaveLength(12);
+      expect(result.every((f) => f.rule === 'uncleaned-global-env-mutation')).toBe(true);
+      expect(result.every((f) => f.severity === 'P2')).toBe(true);
+
+      expect(result[0]?.line).toBe(3);
+      expect(result[0]?.column).toBe(5);
+      expect(result[0]?.message).toContain('process.env.NODE_ENV');
+      expect(result[0]?.hint).toContain('afterEach()/afterAll()');
+
+      expect(result[1]?.message).toContain('process.env.API_URL');
+      expect(result[2]?.message).toContain('process.env.SECRET_TOKEN');
+      expect(result[3]?.message).toContain('process.env.EXTRA');
+      expect(result[4]?.message).toContain('process.env.REGION');
+      expect(result[5]?.message).toContain('process.env.FOO, process.env.BAR');
+      expect(result[6]?.message).toContain('process.env');
+      expect(result[7]?.message).toContain('process.env.BAZ');
+      expect(result[8]?.message).toContain('process.env.QUX');
+      expect(result[9]?.message).toContain('process.env.REF_KEY');
+      expect(result[10]?.message).toContain('process.env.OLD_KEY');
+      expect(result[11]?.message).toContain('process.env');
+    });
+
+    it('flags uncleaned globalThis, global, window, process.chdir, and built-in prototype monkey-patches', () => {
+      const code = [
+        "describe('global, chdir, and prototype leaks', () => {",
+        "  it('mutates global hosts without cleanup', () => {",
+        '    globalThis.fetch = vi.fn();',
+        '    global.crypto = mockCrypto;',
+        '    window.matchMedia = mockMatchMedia;',
+        "    globalThis['__FLAG__'] = true;",
+        '    (globalThis as Record<string, number>).counter++;',
+        '    delete globalThis.oldFlag;',
+        '    globalThis.console.error = vi.fn();',
+        '    globalThis[dynamicKey] = 1;',
+        '    Object.assign(globalThis, { customGlobal: 42 });',
+        '    expect(globalThis.fetch).toBeDefined();',
+        '  });',
+        '',
+        "  it('changes cwd and patches built-in prototypes without restoration', () => {",
+        "    process.chdir('/tmp/work');",
+        "    globalThis.process.chdir('/tmp/other');",
+        '    Array.prototype.customFind = () => null;',
+        "    String.prototype['customTrim'] = () => '';",
+        '    delete Date.prototype.toISOString;',
+        '    Object.assign(Array.prototype, { lastItem: () => null });',
+        "    Object.defineProperty(Promise.prototype, 'tap', { value: () => {} });",
+        '    Object.setPrototypeOf(Map.prototype, customProto);',
+        '    globalThis.Set.prototype.union = () => new Set();',
+        '    Intl.DateTimeFormat.prototype.customFmt = () => "";',
+        '    expect(process.cwd()).toBeDefined();',
+        '  });',
+        '});',
+      ].join('\n');
+
+      const result = findings(code, [uncleanedGlobalEnvMutation]);
+
+      expect(result).toHaveLength(19);
+      expect(result.every((f) => f.rule === 'uncleaned-global-env-mutation')).toBe(true);
+      expect(result.some((f) => f.message.includes('globalThis.fetch'))).toBe(true);
+      expect(result.some((f) => f.message.includes('global.crypto'))).toBe(true);
+      expect(result.some((f) => f.message.includes('window.matchMedia'))).toBe(true);
+      expect(result.some((f) => f.message.includes('process.chdir(...)'))).toBe(true);
+      expect(result.some((f) => f.message.includes('Array.prototype.customFind'))).toBe(true);
+      expect(result.some((f) => f.message.includes('String.prototype.customTrim'))).toBe(true);
+      expect(result.some((f) => f.message.includes('Promise.prototype.tap'))).toBe(true);
+      expect(result.some((f) => f.message.includes('Set.prototype.union'))).toBe(true);
+      expect(result.some((f) => f.message.includes('Intl.DateTimeFormat.prototype.customFmt'))).toBe(
+        true,
+      );
+    });
+
+    it('flags uncleaned mutations inside beforeEach, beforeAll, before, and test.beforeEach hooks', () => {
+      const result = findings(
+        `describe('hook leaks', () => {
+           function setupHookEnv() {
+             process.env.HELPER_FLAG = 'on';
+           }
+           beforeEach(setupHookEnv);
+           beforeEach(() => {
+             process.env.FEATURE_A = '1';
+           });
+           beforeAll(() => {
+             globalThis.APP_BOOTED = true;
+           });
+           before(() => {
+             process.chdir('/tmp');
+           });
+           test.beforeEach(() => {
+             Array.prototype.extra = () => 1;
+           });
+           it('runs assertions', () => {
+             expect(process.env.FEATURE_A).toBe('1');
+           });
+         });`,
+        [uncleanedGlobalEnvMutation],
+      );
+
+      expect(result).toHaveLength(5);
+      expect(result[0]?.message).toContain('Hook "beforeEach"');
+      expect(result[0]?.message).toContain('process.env.HELPER_FLAG');
+      expect(result[1]?.message).toContain('process.env.FEATURE_A');
+      expect(result[2]?.message).toContain('Hook "beforeAll"');
+      expect(result[2]?.message).toContain('globalThis.APP_BOOTED');
+      expect(result[3]?.message).toContain('Hook "before"');
+      expect(result[3]?.message).toContain('process.chdir(...)');
+      expect(result[4]?.message).toContain('Array.prototype.extra');
+    });
+
+    it('flags partial cleanup, mismatched finally targets, sibling-only hooks, restoreAllMocks-only, and unguarded inline restores', () => {
+      const partialResult = findings(
+        `describe('partial cleanup', () => {
+           afterEach(() => {
+             delete process.env.CLEAN_KEY;
+             vi.restoreAllMocks();
+           });
+
+           it('cleans only one of two mutated keys', () => {
+             process.env.CLEAN_KEY = 'ok';
+             process.env.LEAKED_KEY = 'oops';
+             Array.prototype.leakedMethod = () => {};
+             expect(process.env.CLEAN_KEY).toBe('ok');
+           });
+         });`,
+        [uncleanedGlobalEnvMutation],
+      );
+      expect(partialResult).toHaveLength(2);
+      expect(partialResult[0]?.message).toContain('process.env.LEAKED_KEY');
+      expect(partialResult[1]?.message).toContain('Array.prototype.leakedMethod');
+
+      const mismatchedScopeAndTry = findings(
+        `describe('sibling', () => {
+           afterEach(() => {
+             delete process.env.SIBLING_KEY;
+           });
+           it('clean in sibling', () => {
+             process.env.SIBLING_KEY = '1';
+             expect(process.env.SIBLING_KEY).toBe('1');
+           });
+         });
+
+         describe('unprotected', () => {
+           it('has mismatched finally, catch-only cleanup, and non-finally inline restore', () => {
+             try {
+               process.env.MISSING_FINALLY = '1';
+               expect(1).toBe(1);
+             } finally {
+               delete process.env.OTHER_KEY;
+             }
+
+             try {
+               process.env.CATCH_ONLY = '1';
+               expect(1).toBe(1);
+             } catch {
+               delete process.env.CATCH_ONLY;
+             }
+
+             const prev = process.env.INLINE_NO_FINALLY;
+             process.env.INLINE_NO_FINALLY = 'temp';
+             expect(process.env.INLINE_NO_FINALLY).toBe('temp');
+             process.env.INLINE_NO_FINALLY = prev;
+           });
+         });`,
+        [uncleanedGlobalEnvMutation],
+      );
+      expect(mismatchedScopeAndTry).toHaveLength(3);
+      expect(mismatchedScopeAndTry.map((f) => f.message)).toEqual([
+        expect.stringContaining('process.env.MISSING_FINALLY'),
+        expect.stringContaining('process.env.CATCH_ONLY'),
+        expect.stringContaining('process.env.INLINE_NO_FINALLY'),
+      ]);
+
+      const unstubEnvsOnlyForNonEnv = findings(
+        `describe('wrong unstub helper', () => {
+           afterEach(() => {
+             vi.unstubAllEnvs();
+           });
+           it('mutates non-env globals', () => {
+             globalThis.fetch = vi.fn();
+             process.chdir('/tmp');
+             expect(globalThis.fetch).toBeDefined();
+           });
+         });`,
+        [uncleanedGlobalEnvMutation],
+      );
+      expect(unstubEnvsOnlyForNonEnv).toHaveLength(2);
+    });
+  });
+
+  describe('safe patterns (no false positives)', () => {
+    it('accepts afterEach, afterAll, after, and parent suite cleanup hooks including helper callbacks', () => {
+      expect(
+        findings(
+          `describe('parent suite cleanup', () => {
+             const origFetch = globalThis.fetch;
+             const origSlice = Array.prototype.slice;
+             let prevCwd = '';
+
+             function restoreSuiteGlobals() {
+               delete process.env.DYNAMIC_FLAG;
+               global.fetch = origFetch;
+               Array.prototype.slice = origSlice;
+             }
+
+             beforeEach(() => {
+               prevCwd = process.cwd();
+               process.chdir('/tmp');
+             });
+
+             afterEach(restoreSuiteGlobals);
+
+             after(() => {
+               process.chdir(prevCwd);
+             });
+
+             describe('nested suite', () => {
+               it('mutates cleaned targets safely', () => {
+                 process.env.DYNAMIC_FLAG = '1';
+                 globalThis.fetch = vi.fn();
+                 Array.prototype.slice = () => [];
+                 expect(globalThis.fetch).toBeDefined();
+               });
+             });
+           });`,
+          [uncleanedGlobalEnvMutation],
+        ),
+      ).toEqual([]);
+
+      expect(
+        findings(
+          `describe('beforeAll and afterAll pairing', () => {
+             beforeAll(() => {
+               Object.defineProperty(globalThis, 'localStorage', {
+                 value: mockStorage,
+                 configurable: true,
+               });
+               Object.assign(process.env, { PORT: '8080', HOST: 'localhost' });
+             });
+
+             afterAll(() => {
+               Reflect.deleteProperty(globalThis, 'localStorage');
+               delete process.env.PORT;
+               delete process.env.HOST;
+             });
+
+             it('reads configured globals', () => {
+               expect(process.env.PORT).toBe('8080');
+             });
+           });`,
+          [uncleanedGlobalEnvMutation],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts vi.unstubAllEnvs, vi.unstubAllGlobals, jest.resetModules, and saved snapshot restoration', () => {
+      expect(
+        findings(
+          `describe('vitest unstub hooks', () => {
+             afterEach(vi.unstubAllEnvs);
+             afterEach(() => {
+               vi.unstubAllGlobals();
+             });
+
+             it('mutates env and global with unstub hooks', () => {
+               process.env.TOKEN = 'xyz';
+               window.matchMedia = vi.fn();
+               expect(process.env.TOKEN).toBe('xyz');
+             });
+           });
+
+           describe('jest OLD_ENV and resetModules pattern', () => {
+             const OLD_ENV = process.env;
+
+             beforeEach(() => {
+               jest.resetModules();
+               process.env = { ...OLD_ENV };
+             });
+
+             afterAll(() => {
+               process.env = OLD_ENV;
+             });
+
+             it('sets env var safely inside suite', () => {
+               process.env.SERVICE_URL = 'https://local.test';
+               expect(process.env.SERVICE_URL).toContain('local.test');
+             });
+           });
+
+           describe('afterEach resetModules and destructuring snapshot', () => {
+             const { NODE_ENV: prevNodeEnv } = process.env;
+             const origEnvClone = Object.assign({}, process.env);
+
+             afterEach(() => {
+               jest.resetModules();
+               Object.assign(process.env, origEnvClone);
+               if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+               else process.env.NODE_ENV = prevNodeEnv;
+             });
+
+             it('overrides env safely', () => {
+               process.env.NODE_ENV = 'staging';
+               process.env.EXTRA = 'true';
+               expect(process.env.NODE_ENV).toBe('staging');
+             });
+           });`,
+          [uncleanedGlobalEnvMutation],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts try..finally rollbacks, descriptor restoration, local finally helpers, and dynamic loop cleanup', () => {
+      expect(
+        findings(
+          `describe('try finally rollbacks', () => {
+             it('restores env, cwd, global, and prototype in finally blocks', () => {
+               const prevMode = process.env.MODE;
+               const prevCwd = process.cwd();
+               const atDesc = Object.getOwnPropertyDescriptor(Array.prototype, 'at');
+               const { console: origConsole } = globalThis;
+               function restoreEnv() {
+                 if (prevMode === undefined) delete process.env.MODE;
+                 else process.env.MODE = prevMode;
+               }
+
+               try {
+                 process.env.MODE = 'ci';
+                 process.chdir('/tmp');
+                 globalThis.console.warn = vi.fn();
+                 if (atDesc) {
+                   Object.defineProperty(Array.prototype, 'at', { value: () => 'x' });
+                 }
+                 expect(process.env.MODE).toBe('ci');
+               } finally {
+                 restoreEnv();
+                 process.chdir(prevCwd);
+                 globalThis.console = origConsole;
+                 if (atDesc) {
+                   Object.defineProperty(Array.prototype, 'at', atDesc);
+                 }
+               }
+             });
+           });
+
+           describe('dynamic key cleanup loop', () => {
+             const addedKeys: string[] = [];
+             afterEach(() => {
+               for (const key of addedKeys) {
+                 delete process.env[key];
+                 delete globalThis[key];
+                 delete (Array.prototype as Record<string, unknown>)[key];
+               }
+             });
+             it('adds dynamic env and global entries', () => {
+               process.env['DYN_A'] = '1';
+               globalThis.dynProp = '2';
+               Array.prototype.dynHelper = () => 3;
+               expect(process.env['DYN_A']).toBe('1');
+             });
+           });`,
+          [uncleanedGlobalEnvMutation],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts managed vi.stubEnv/vi.stubGlobal/spyOn, reads, local copies, and shadowed identifiers', () => {
+      expect(
+        findings(
+          `import { process as mockProcess } from './mock-process';
+
+           describe('managed APIs, reads, and shadows', () => {
+             it('uses managed Vitest and Jest helpers', () => {
+               vi.stubEnv('API_URL', 'https://mock.local');
+               vi.stubGlobal('fetch', vi.fn());
+               const envSpy = vi.spyOn(process.env, 'NODE_ENV', 'get');
+               const fetchSpy = jest.spyOn(globalThis, 'fetch');
+               const mapSpy = vi.spyOn(Array.prototype, 'map');
+               expect(envSpy).toBeDefined();
+               expect(fetchSpy).toBeDefined();
+               expect(mapSpy).toBeDefined();
+             });
+
+             it('performs non-mutating reads and clones safely', () => {
+               const current = process.env.NODE_ENV;
+               const copy = { ...process.env };
+               copy.NODE_ENV = 'test';
+               const merged = Object.assign({}, process.env, { PORT: '3000' });
+               const sliced = Array.prototype.slice.call([1, 2, 3]);
+               expect(current).toBeDefined();
+               expect(merged.PORT).toBe('3000');
+               expect(sliced).toEqual([1, 2, 3]);
+               expect(globalThis.Date.now()).toBeGreaterThan(0);
+             });
+
+             it('ignores locally shadowed globals, custom classes, and mocked process imports', () => {
+               const window = { location: { href: '' } };
+               window.location.href = 'https://example.test';
+               class CustomWidget {
+                 render() {
+                   return 'ok';
+                 }
+               }
+               CustomWidget.prototype.render = () => 'patched';
+               mockProcess.env.LOCAL = '1';
+               expect(window.location.href).toContain('example');
+             });
+           });`,
+          [uncleanedGlobalEnvMutation],
+        ),
+      ).toEqual([]);
+    });
+  });
+});
+
 describe('RULE_CATALOG & getRuleById', () => {
-  it('registers all 29 AST rules with unique IDs aligned with rules array', () => {
-    expect(RULE_CATALOG).toHaveLength(29);
-    expect(rules).toHaveLength(29);
+  it('registers all 30 AST rules with unique IDs aligned with rules array', () => {
+    expect(RULE_CATALOG).toHaveLength(30);
+    expect(rules).toHaveLength(30);
 
     const ids = RULE_CATALOG.map((entry) => entry.id);
-    expect(new Set(ids).size).toBe(29);
+    expect(new Set(ids).size).toBe(30);
     expect(RULE_CATALOG.map((entry) => entry.rule)).toEqual(rules);
   });
 
@@ -4466,6 +4909,8 @@ describe('RULE_CATALOG & getRuleById', () => {
     expect(getRuleById('broad-error-assertion')).toBe(broadErrorAssertion);
     expect(getRuleById('unverified-loop-assertion')).toBe(unverifiedLoopAssertion);
     expect(getRuleById('spy-not-restored')).toBe(spyNotRestored);
+    expect(getRuleById('uncleaned-global-env-mutation')).toBe(uncleanedGlobalEnvMutation);
+    expect(exportedUncleanedGlobalEnvMutation).toBe(uncleanedGlobalEnvMutation);
     expect(getRuleById('no-assertion')).toBe(noAssertion);
     expect(getRuleById('non-existent-rule')).toBeUndefined();
   });

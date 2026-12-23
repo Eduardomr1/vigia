@@ -853,6 +853,69 @@ describe('CLI --format sarif and output options (-o, --output)', () => {
       const disabledParsed = JSON.parse(disabledResult.outputText) as SarifLog;
       expect(disabledParsed.runs[0]?.results).toHaveLength(0);
     });
+
+    it('serializes uncleaned-global-env-mutation with OASIS SARIF v2.1.0 schema compliance and respects --disable-rule', () => {
+      const fixtureFile = path.join(tmpDir, 'global-env-leak.test.ts');
+      fs.writeFileSync(
+        fixtureFile,
+        `describe('rule 30 uncleaned-global-env-mutation', () => {
+          it('leaks env mutation', () => {
+            process.env.API_ENDPOINT = 'https://staging.example.test';
+            expect(process.env.API_ENDPOINT).toContain('staging');
+          });
+          it('leaks globalThis and chdir', () => {
+            globalThis.fetch = vi.fn();
+            process.chdir('/tmp');
+            expect(globalThis.fetch).toBeDefined();
+          });
+        });`,
+        'utf8',
+      );
+
+      const cliResult = runCli(
+        [
+          '--files',
+          fixtureFile,
+          '--only-rules',
+          'uncleaned-global-env-mutation',
+          '--format',
+          'sarif',
+          '--fail-on',
+          'p2',
+        ],
+        { writeStdout: false },
+      );
+      expect(cliResult.exitCode).toBe(1);
+
+      const parsed = JSON.parse(cliResult.outputText) as SarifLog;
+      expect(validateSarifCompliance(parsed).valid).toBe(true);
+      const driverRules = parsed.runs[0]?.tool.driver.rules ?? [];
+      expect(driverRules).toHaveLength(1);
+      expect(driverRules[0]?.id).toBe('uncleaned-global-env-mutation');
+      expect(driverRules[0]?.defaultConfiguration.level).toBe('warning');
+      expect(driverRules[0]?.shortDescription.text).not.toContain('Test quality rule:');
+      expect(parsed.runs[0]?.results).toHaveLength(3);
+      expect(parsed.runs[0]?.results[0]?.locations[0]?.physicalLocation.region.startLine).toBe(3);
+      expect(parsed.runs[0]?.results[1]?.locations[0]?.physicalLocation.region.startLine).toBe(7);
+      expect(parsed.runs[0]?.results[2]?.locations[0]?.physicalLocation.region.startLine).toBe(8);
+
+      const disabledResult = runCli(
+        [
+          '--files',
+          fixtureFile,
+          '--disable-rule',
+          'uncleaned-global-env-mutation',
+          '--format',
+          'sarif',
+          '--fail-on',
+          'p2',
+        ],
+        { writeStdout: false },
+      );
+      expect(disabledResult.exitCode).toBe(0);
+      const disabledParsed = JSON.parse(disabledResult.outputText) as SarifLog;
+      expect(disabledParsed.runs[0]?.results).toHaveLength(0);
+    });
   });
 });
 

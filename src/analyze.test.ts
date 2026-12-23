@@ -336,6 +336,53 @@ describe('analyzeFiles', () => {
     expect(suppressedByConfig.findings.filter((f) => f.rule === 'spy-not-restored')).toHaveLength(0);
   });
 
+  it('detects uncleaned-global-env-mutation in multi-file fixture analysis and respects disabledRules', () => {
+    const leaked = write(
+      'env-leaked.test.ts',
+      `describe('leaked env', () => {
+         beforeEach(() => {
+           process.env.MODE = 'debug';
+         });
+         it('runs with mutated env and prototype', () => {
+           Array.prototype.customMethod = () => 1;
+           expect(process.env.MODE).toBe('debug');
+         });
+       });`,
+    );
+    const clean = write(
+      'env-clean.test.ts',
+      `describe('cleaned env', () => {
+         afterEach(() => {
+           vi.unstubAllEnvs();
+           delete (Array.prototype as Record<string, unknown>).customMethod;
+         });
+         it('cleans env and prototype in afterEach', () => {
+           process.env.MODE = 'debug';
+           Array.prototype.customMethod = () => 1;
+           expect(process.env.MODE).toBe('debug');
+         });
+       });`,
+    );
+
+    const envRule = getRuleById('uncleaned-global-env-mutation');
+    expect(envRule).toBeDefined();
+
+    const detected = analyzeFiles([leaked, clean], {
+      rules: envRule ? [envRule] : [],
+    });
+    expect(detected.filesAnalyzed).toBe(2);
+    expect(detected.findings).toHaveLength(2);
+    expect(detected.findings.every((f) => f.rule === 'uncleaned-global-env-mutation')).toBe(true);
+    expect(detected.findings.every((f) => f.file === leaked)).toBe(true);
+
+    const suppressedByConfig = analyzeFiles([leaked, clean], {
+      disabledRules: new Set(['uncleaned-global-env-mutation']),
+    });
+    expect(
+      suppressedByConfig.findings.filter((f) => f.rule === 'uncleaned-global-env-mutation'),
+    ).toHaveLength(0);
+  });
+
   it('applies specific rules when given', () => {
     const a = write('a.test.ts', `it.skip('omitida', () => { expect(1).toBe(2); });`);
     expect(analyzeFiles([a], { rules: [] }).findings).toEqual([]);
@@ -505,6 +552,7 @@ describe('CLI integration: codeframes, --list-rules, and --quiet', () => {
     expect(payload.rules.some((r) => r.id === 'broad-error-assertion')).toBe(true);
     expect(payload.rules.some((r) => r.id === 'unverified-loop-assertion')).toBe(true);
     expect(payload.rules.some((r) => r.id === 'spy-not-restored')).toBe(true);
+    expect(payload.rules.some((r) => r.id === 'uncleaned-global-env-mutation')).toBe(true);
   });
 
   it('auto-discovers .vigiarc.json, applies ignore globs, rule overrides, and CLI rule flags', () => {

@@ -295,4 +295,18 @@ describe('applySuppressions', () => {
     expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
     expect(findings.filter((f) => f.rule === 'unjustified-suppression')).toHaveLength(0);
   });
+
+  it('suppresses uncleaned-global-env-mutation with valid justification', () => {
+    const code = `
+      it('intentionally sets global test flag cleaned by global setupFiles', () => {
+        // vigia-ignore-next-line uncleaned-global-env-mutation -- reset in global vitest afterEach setup
+        process.env.VIGIA_MODE = 'audit';
+        expect(process.env.VIGIA_MODE).toBe('audit');
+      });
+    `;
+    const findings = analyzeSource('test.spec.ts', code);
+    expect(findings.filter((f) => f.rule === 'uncleaned-global-env-mutation')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'unjustified-suppression')).toHaveLength(0);
+  });
 });
