@@ -790,6 +790,69 @@ describe('CLI --format sarif and output options (-o, --output)', () => {
       }
       expect(parsed.runs[0]?.results).toHaveLength(2);
     });
+
+    it('serializes spy-not-restored with OASIS SARIF v2.1.0 schema compliance and respects --disable-rule', () => {
+      const fixtureFile = path.join(tmpDir, 'spy-leak.test.ts');
+      fs.writeFileSync(
+        fixtureFile,
+        `describe('rule 29 spy-not-restored', () => {
+          it('leaks jest spy', () => {
+            const spy = jest.spyOn(api, 'fetch').mockResolvedValue('ok');
+            api.fetch();
+            expect(spy).toHaveBeenCalledTimes(1);
+          });
+          it('leaks vitest spy', () => {
+            const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+            console.warn('check');
+            expect(warnSpy).toHaveBeenCalledWith('check');
+          });
+        });`,
+        'utf8',
+      );
+
+      const cliResult = runCli(
+        [
+          '--files',
+          fixtureFile,
+          '--only-rules',
+          'spy-not-restored',
+          '--format',
+          'sarif',
+          '--fail-on',
+          'p2',
+        ],
+        { writeStdout: false },
+      );
+      expect(cliResult.exitCode).toBe(1);
+
+      const parsed = JSON.parse(cliResult.outputText) as SarifLog;
+      expect(validateSarifCompliance(parsed).valid).toBe(true);
+      const driverRules = parsed.runs[0]?.tool.driver.rules ?? [];
+      expect(driverRules).toHaveLength(1);
+      expect(driverRules[0]?.id).toBe('spy-not-restored');
+      expect(driverRules[0]?.defaultConfiguration.level).toBe('warning');
+      expect(driverRules[0]?.shortDescription.text).not.toContain('Test quality rule:');
+      expect(parsed.runs[0]?.results).toHaveLength(2);
+      expect(parsed.runs[0]?.results[0]?.locations[0]?.physicalLocation.region.startLine).toBe(3);
+      expect(parsed.runs[0]?.results[1]?.locations[0]?.physicalLocation.region.startLine).toBe(8);
+
+      const disabledResult = runCli(
+        [
+          '--files',
+          fixtureFile,
+          '--disable-rule',
+          'spy-not-restored',
+          '--format',
+          'sarif',
+          '--fail-on',
+          'p2',
+        ],
+        { writeStdout: false },
+      );
+      expect(disabledResult.exitCode).toBe(0);
+      const disabledParsed = JSON.parse(disabledResult.outputText) as SarifLog;
+      expect(disabledParsed.runs[0]?.results).toHaveLength(0);
+    });
   });
 });
 

@@ -296,6 +296,46 @@ describe('analyzeFiles', () => {
     expect(result.findings.filter((f) => f.rule === 'unverified-loop-assertion')).toHaveLength(1);
   });
 
+  it('detects spy-not-restored in multi-file fixture analysis and respects disabledRules', () => {
+    const leaked = write(
+      'spy-leaked.test.ts',
+      `it('leaves spy active', () => {
+         const spy = jest.spyOn(api, 'fetch');
+         api.fetch();
+         expect(spy).toHaveBeenCalledTimes(1);
+       });`,
+    );
+    const clean = write(
+      'spy-clean.test.ts',
+      `describe('restored suite', () => {
+         afterEach(() => {
+           vi.restoreAllMocks();
+         });
+         it('restores spies via hook', () => {
+           const spy = vi.spyOn(api, 'fetch');
+           api.fetch();
+           expect(spy).toHaveBeenCalledTimes(1);
+         });
+       });`,
+    );
+
+    const spyRule = getRuleById('spy-not-restored');
+    expect(spyRule).toBeDefined();
+
+    const detected = analyzeFiles([leaked, clean], {
+      rules: spyRule ? [spyRule] : [],
+    });
+    expect(detected.filesAnalyzed).toBe(2);
+    expect(detected.findings).toHaveLength(1);
+    expect(detected.findings[0]?.rule).toBe('spy-not-restored');
+    expect(detected.findings[0]?.file).toBe(leaked);
+
+    const suppressedByConfig = analyzeFiles([leaked, clean], {
+      disabledRules: new Set(['spy-not-restored']),
+    });
+    expect(suppressedByConfig.findings.filter((f) => f.rule === 'spy-not-restored')).toHaveLength(0);
+  });
+
   it('applies specific rules when given', () => {
     const a = write('a.test.ts', `it.skip('omitida', () => { expect(1).toBe(2); });`);
     expect(analyzeFiles([a], { rules: [] }).findings).toEqual([]);
@@ -464,6 +504,7 @@ describe('CLI integration: codeframes, --list-rules, and --quiet', () => {
     expect(payload.rules.some((r) => r.id === 'mutable-clock-without-fake-timers')).toBe(true);
     expect(payload.rules.some((r) => r.id === 'broad-error-assertion')).toBe(true);
     expect(payload.rules.some((r) => r.id === 'unverified-loop-assertion')).toBe(true);
+    expect(payload.rules.some((r) => r.id === 'spy-not-restored')).toBe(true);
   });
 
   it('auto-discovers .vigiarc.json, applies ignore globs, rule overrides, and CLI rule flags', () => {

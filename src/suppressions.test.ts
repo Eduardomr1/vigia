@@ -280,4 +280,19 @@ describe('applySuppressions', () => {
     expect(findings.filter((f) => f.rule === 'unverified-loop-assertion')).toHaveLength(0);
     expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
   });
+
+  it('suppresses spy-not-restored with valid justification', () => {
+    const code = `
+      it('intentionally keeps global telemetry spy active across suite', () => {
+        // vigia-ignore-next-line spy-not-restored -- restored by global vitest setupFiles hook
+        const spy = vi.spyOn(telemetry, 'track');
+        telemetry.track('boot');
+        expect(spy).toHaveBeenCalledWith('boot');
+      });
+    `;
+    const findings = analyzeSource('test.spec.ts', code);
+    expect(findings.filter((f) => f.rule === 'spy-not-restored')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'unjustified-suppression')).toHaveLength(0);
+  });
 });

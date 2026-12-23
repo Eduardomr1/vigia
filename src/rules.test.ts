@@ -23,6 +23,7 @@ import {
   rules,
   sharedMutableTestState,
   skippedTest,
+  spyNotRestored,
   swallowedAssertionError,
   tautology,
   unawaitedTestingLibraryAsync,
@@ -4217,13 +4218,238 @@ describe('unverifiedLoopAssertion', () => {
   });
 });
 
+describe('spyNotRestored', () => {
+  describe('positive cases', () => {
+    it('flags jest.spyOn and vi.spyOn calls with accurate 1-based line and column when never restored', () => {
+      const code = [
+        "describe('spy leaks', () => {",
+        "  it('spies with jest without restoring', () => {",
+        "    const fetchSpy = jest.spyOn(api, 'fetch').mockResolvedValue({ ok: true });",
+        '    api.fetch();',
+        '    expect(fetchSpy).toHaveBeenCalledTimes(1);',
+        '  });',
+        '',
+        "  it('spies with vi without assigning or restoring', () => {",
+        "    vi.spyOn(console, 'error').mockImplementation(() => {});",
+        '    runRisky();',
+        '    expect(console.error).toHaveBeenCalledWith("boom");',
+        '  });',
+        '});',
+      ].join('\n');
+
+      const result = findings(code, [spyNotRestored]);
+
+      expect(result).toHaveLength(2);
+      expect(result.every((f) => f.rule === 'spy-not-restored')).toBe(true);
+      expect(result.every((f) => f.severity === 'P2')).toBe(true);
+
+      expect(result[0]?.line).toBe(3);
+      expect(result[0]?.column).toBe(22);
+      expect(result[0]?.message).toContain("jest.spyOn(api, 'fetch')");
+      expect(result[0]?.hint).toContain('fetchSpy.mockRestore()');
+      expect(result[0]?.hint).toContain('jest.restoreAllMocks()');
+
+      expect(result[1]?.line).toBe(9);
+      expect(result[1]?.column).toBe(5);
+      expect(result[1]?.message).toContain("vi.spyOn(console, 'error')");
+      expect(result[1]?.hint).toContain('.mockRestore()');
+      expect(result[1]?.hint).toContain('vi.restoreAllMocks()');
+    });
+
+    it('still flags spies when only clearAllMocks or resetAllMocks are called', () => {
+      const result = findings(
+        `describe('insufficient cleanup', () => {
+           afterEach(() => {
+             jest.clearAllMocks();
+             jest.resetAllMocks();
+             vi.clearAllMocks();
+             vi.resetAllMocks();
+           });
+
+           it('leaks spy implementation across tests', () => {
+             const spy = jest.spyOn(service, 'compute').mockReturnValue(42);
+             expect(service.compute()).toBe(42);
+             expect(spy).toHaveBeenCalledTimes(1);
+           });
+         });`,
+        [spyNotRestored],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('spy-not-restored');
+      expect(result[0]?.message).toContain("jest.spyOn(service, 'compute')");
+    });
+
+    it('flags an unrestored spy even when another named spy in the same file calls .mockRestore()', () => {
+      const result = findings(
+        `describe('partial spy cleanup', () => {
+           it('restores first spy', () => {
+             const firstSpy = jest.spyOn(logger, 'info');
+             logger.info('ok');
+             expect(firstSpy).toHaveBeenCalledWith('ok');
+             firstSpy.mockRestore();
+           });
+
+           it('forgets to restore second spy', () => {
+             const secondSpy = vi.spyOn(logger, 'warn');
+             logger.warn('careful');
+             expect(secondSpy).toHaveBeenCalledWith('careful');
+           });
+         });`,
+        [spyNotRestored],
+      );
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.rule).toBe('spy-not-restored');
+      expect(result[0]?.message).toContain("vi.spyOn(logger, 'warn')");
+      expect(result[0]?.hint).toContain('secondSpy.mockRestore()');
+    });
+  });
+
+  describe('safe patterns (no false positives)', () => {
+    it('accepts spies restored via .mockRestore() directly, in afterEach, via optional chaining, or via collection cleanup', () => {
+      expect(
+        findings(
+          `describe('direct mockRestore', () => {
+             let sharedSpy: jest.SpyInstance;
+
+             beforeEach(() => {
+               sharedSpy = jest.spyOn(clock, 'now').mockReturnValue(100);
+             });
+
+             afterEach(() => {
+               sharedSpy?.mockRestore();
+             });
+
+             it('restores inline and shared spies', () => {
+               const localSpy = vi.spyOn(api, 'get').mockResolvedValue('ok');
+               expect(clock.now()).toBe(100);
+               expect(localSpy).toBeDefined();
+               localSpy.mockRestore();
+             });
+           });`,
+          [spyNotRestored],
+        ),
+      ).toEqual([]);
+
+      expect(
+        findings(
+          `describe('collection mockRestore', () => {
+             const spies: Array<{ mockRestore(): void }> = [];
+
+             afterEach(() => {
+               spies.forEach((s) => s.mockRestore());
+             });
+
+             it('tracks spy in array for cleanup', () => {
+               spies.push(jest.spyOn(api, 'post'));
+               api.post('/items');
+               expect(spies).toHaveLength(1);
+             });
+           });`,
+          [spyNotRestored],
+        ),
+      ).toEqual([]);
+
+      expect(
+        findings(
+          `describe('cast mockRestore', () => {
+             afterEach(() => {
+               (console.warn as jest.Mock).mockRestore();
+             });
+
+             it('spies on console.warn', () => {
+               jest.spyOn(console, 'warn').mockImplementation(() => {});
+               console.warn('test');
+               expect(console.warn).toHaveBeenCalledWith('test');
+             });
+           });`,
+          [spyNotRestored],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts spies when jest.restoreAllMocks() or vi.restoreAllMocks() is called or passed to afterEach/afterAll', () => {
+      expect(
+        findings(
+          `describe('jest restoreAllMocks', () => {
+             afterEach(() => {
+               jest.restoreAllMocks();
+             });
+
+             it('uses jest.spyOn safely', () => {
+               const spy = jest.spyOn(api, 'fetch');
+               api.fetch();
+               expect(spy).toHaveBeenCalledTimes(1);
+             });
+           });`,
+          [spyNotRestored],
+        ),
+      ).toEqual([]);
+
+      expect(
+        findings(
+          `describe('vitest restoreAllMocks', () => {
+             afterEach(() => vi.restoreAllMocks());
+
+             it('uses vi.spyOn safely', () => {
+               const spy = vi.spyOn(mailer, 'send');
+               mailer.send('hi');
+               expect(spy).toHaveBeenCalledWith('hi');
+             });
+           });`,
+          [spyNotRestored],
+        ),
+      ).toEqual([]);
+
+      expect(
+        findings(
+          `describe('callback reference restoreAllMocks', () => {
+             afterEach(vi.restoreAllMocks);
+
+             it('uses vi.spyOn safely with callback hook', () => {
+               vi.spyOn(Date, 'now').mockReturnValue(123);
+               expect(Date.now()).toBe(123);
+             });
+           });`,
+          [spyNotRestored],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts auto-disposed using spies and files using jest.fn() / vi.fn() without spyOn', () => {
+      expect(
+        findings(
+          `describe('non-spy mocks and using spies', () => {
+             it('uses jest.fn and vi.fn without mutating existing objects', () => {
+               const fnA = jest.fn();
+               const fnB = vi.fn();
+               fnA('a');
+               fnB('b');
+               expect(fnA).toHaveBeenCalledWith('a');
+               expect(fnB).toHaveBeenCalledWith('b');
+             });
+
+             it('uses explicit resource management for spies', () => {
+               using spy = vi.spyOn(api, 'fetch');
+               api.fetch();
+               expect(spy).toHaveBeenCalledTimes(1);
+             });
+           });`,
+          [spyNotRestored],
+        ),
+      ).toEqual([]);
+    });
+  });
+});
+
 describe('RULE_CATALOG & getRuleById', () => {
-  it('registers all 28 AST rules with unique IDs aligned with rules array', () => {
-    expect(RULE_CATALOG).toHaveLength(28);
-    expect(rules).toHaveLength(28);
+  it('registers all 29 AST rules with unique IDs aligned with rules array', () => {
+    expect(RULE_CATALOG).toHaveLength(29);
+    expect(rules).toHaveLength(29);
 
     const ids = RULE_CATALOG.map((entry) => entry.id);
-    expect(new Set(ids).size).toBe(28);
+    expect(new Set(ids).size).toBe(29);
     expect(RULE_CATALOG.map((entry) => entry.rule)).toEqual(rules);
   });
 
@@ -4239,6 +4465,7 @@ describe('RULE_CATALOG & getRuleById', () => {
     expect(getRuleById('unawaited-testing-library-async')).toBe(unawaitedTestingLibraryAsync);
     expect(getRuleById('broad-error-assertion')).toBe(broadErrorAssertion);
     expect(getRuleById('unverified-loop-assertion')).toBe(unverifiedLoopAssertion);
+    expect(getRuleById('spy-not-restored')).toBe(spyNotRestored);
     expect(getRuleById('no-assertion')).toBe(noAssertion);
     expect(getRuleById('non-existent-rule')).toBeUndefined();
   });
