@@ -35,6 +35,7 @@ export { applySuppressions, extractSuppressions } from './suppressions';
 export type { InlineSuppression } from './suppressions';
 export {
   countBySeverity,
+  formatGithubAnnotations,
   renderCodeframeSnippet,
   renderExecutiveTable,
   renderJson,

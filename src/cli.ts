@@ -7,6 +7,7 @@
  *                              negative assertions
  *   vigia --format markdown    emits the comment ready to post on PR
  *   vigia --format json        emits structured JSON findings report
+ *   vigia --format github      emits GitHub Actions workflow annotations
  *   vigia --format sarif       emits OASIS SARIF v2.1.0 for GitHub Code Scanning
  *   vigia -o results.sarif     redirects output to a file
  *   vigia --fail-on p2         fails on P1 or P2 findings (default: p1)
@@ -32,6 +33,7 @@ import { createBaseline, loadBaseline, saveBaseline, type VigiaBaseline } from '
 import { loadConfig, resolveRulePolicy } from './config';
 import {
   countBySeverity,
+  formatGithubAnnotations,
   renderJson,
   renderReport,
   renderRuleCatalog,
@@ -427,7 +429,8 @@ function emitCliOutput(
   output: string | undefined,
   writeStdout: boolean,
 ): void {
-  const finalContent = outputText.endsWith('\n') ? outputText : `${outputText}\n`;
+  const finalContent =
+    outputText.length === 0 || outputText.endsWith('\n') ? outputText : `${outputText}\n`;
   if (output) {
     const dir = path.dirname(output);
     if (dir && dir !== '.') {
@@ -570,6 +573,9 @@ export function runCli(
     outputText = `${renderReport(result)}\n`;
   } else if (normalizedFormat === 'json') {
     outputText = `${renderJson(result)}\n`;
+  } else if (normalizedFormat === 'github') {
+    const annotations = formatGithubAnnotations(result);
+    outputText = annotations.length > 0 ? `${annotations}\n` : '';
   } else {
     const sources = readFindingSources(result.findings);
     outputText = renderTerminalReport(result, sources);

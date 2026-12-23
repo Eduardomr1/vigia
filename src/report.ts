@@ -11,6 +11,50 @@ import { RULE_DESCRIPTIONS } from './sarif';
 import type { AnalysisResult, BaselineSummary, Finding, Severity } from './types';
 
 const SEVERITY_ORDER: Record<Severity, number> = { P1: 0, P2: 1, P3: 2 };
+const SEVERITY_TO_GITHUB_LEVEL: Record<Severity, 'error' | 'warning' | 'notice'> = {
+  P1: 'error',
+  P2: 'warning',
+  P3: 'notice',
+};
+
+function escapeGithubProperty(value: string): string {
+  return value
+    .replace(/%/g, '%25')
+    .replace(/\r/g, '%0D')
+    .replace(/\n/g, '%0A')
+    .replace(/:/g, '%3A')
+    .replace(/,/g, '%2C');
+}
+
+function escapeGithubData(value: string): string {
+  return value
+    .replace(/%/g, '%25')
+    .replace(/\r/g, '%0D')
+    .replace(/\n/g, '%0A');
+}
+
+/**
+ * Formats findings as GitHub Actions workflow command annotations
+ * (`::error`, `::warning`, `::notice`) for inline PR diff diagnostics.
+ */
+export function formatGithubAnnotations(result: AnalysisResult): string {
+  if (result.findings.length === 0) {
+    return '';
+  }
+
+  return result.findings
+    .map((f) => {
+      const level = SEVERITY_TO_GITHUB_LEVEL[f.severity];
+      const escapedFile = escapeGithubProperty(f.file.replace(/\\/g, '/'));
+      const line = Number.isFinite(f.line) ? Math.max(1, Math.floor(f.line)) : 1;
+      const column = Number.isFinite(f.column) ? Math.max(1, Math.floor(f.column)) : 1;
+      const escapedTitle = escapeGithubProperty(`vigia (${f.rule})`);
+      const escapedMessage = escapeGithubData(f.message);
+      const escapedHint = escapeGithubData(f.hint);
+      return `::${level} file=${escapedFile},line=${line},col=${column},title=${escapedTitle}::${escapedMessage} Hint: ${escapedHint}`;
+    })
+    .join('\n');
+}
 
 export interface CodeframeOptions {
   readonly contextLines?: number;
