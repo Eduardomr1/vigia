@@ -4826,6 +4826,247 @@ export const unverifiedLoopAssertion: Rule = (context) => {
   return findings;
 };
 
+type SpyFramework = 'jest' | 'vi';
+
+interface SpyCreationSite {
+  readonly node: ts.CallExpression;
+  readonly framework: SpyFramework;
+  readonly callLabel: string;
+  readonly assignedName: string | null;
+  readonly autoDisposed: boolean;
+  readonly inlineRestored: boolean;
+}
+
+function parseFrameworkSpyOnCall(node: ts.CallExpression): SpyFramework | null {
+  const callee = unwrapParens(node.expression);
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'spyOn') {
+    return null;
+  }
+  const receiver = unwrapParens(callee.expression);
+  if (!ts.isIdentifier(receiver)) return null;
+  if (receiver.text === 'jest' || receiver.text === 'vi') {
+    return receiver.text;
+  }
+  return null;
+}
+
+function isRestoreAllMocksExpression(expr: ts.Expression): boolean {
+  const unwrapped = unwrapParens(expr);
+  if (!ts.isPropertyAccessExpression(unwrapped) || unwrapped.name.text !== 'restoreAllMocks') {
+    return false;
+  }
+  const receiver = unwrapParens(unwrapped.expression);
+  return ts.isIdentifier(receiver) && (receiver.text === 'jest' || receiver.text === 'vi');
+}
+
+function isInlineSpyOnChain(expr: ts.Expression): boolean {
+  let current: ts.Expression = unwrapTypeAndParens(expr);
+  while (ts.isCallExpression(current)) {
+    if (parseFrameworkSpyOnCall(current) !== null) {
+      return true;
+    }
+    const callee = unwrapParens(current.expression);
+    if (ts.isPropertyAccessExpression(callee)) {
+      current = unwrapTypeAndParens(callee.expression);
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
+function formatSpyCallLabel(
+  node: ts.CallExpression,
+  framework: SpyFramework,
+  source: ts.SourceFile,
+): string {
+  const objArg = node.arguments[0];
+  const methodArg = node.arguments[1];
+  if (objArg && methodArg && ts.isStringLiteralLike(methodArg)) {
+    const objText = objArg.getText(source).replace(/\s+/g, ' ').trim();
+    if (objText.length > 0 && objText.length <= 40) {
+      return `${framework}.spyOn(${objText}, '${methodArg.text}')`;
+    }
+  }
+  return `${framework}.spyOn(...)`;
+}
+
+function inspectSpyChainContext(spyCall: ts.CallExpression): {
+  assignedName: string | null;
+  autoDisposed: boolean;
+  inlineRestored: boolean;
+} {
+  let current: ts.Node = spyCall;
+  let inlineRestored = false;
+
+  while (current.parent) {
+    const parent = current.parent;
+    if (
+      (ts.isParenthesizedExpression(parent) ||
+        ts.isAsExpression(parent) ||
+        ts.isTypeAssertionExpression(parent) ||
+        ts.isSatisfiesExpression(parent) ||
+        ts.isNonNullExpression(parent)) &&
+      parent.expression === current
+    ) {
+      current = parent;
+      continue;
+    }
+
+    if (
+      ts.isPropertyAccessExpression(parent) &&
+      parent.expression === current &&
+      parent.parent &&
+      ts.isCallExpression(parent.parent) &&
+      parent.parent.expression === parent
+    ) {
+      if (parent.name.text === 'mockRestore') {
+        inlineRestored = true;
+      }
+      current = parent.parent;
+      continue;
+    }
+
+    break;
+  }
+
+  let assignedName: string | null = null;
+  let autoDisposed = false;
+  const container = current.parent;
+
+  if (
+    container &&
+    ts.isVariableDeclaration(container) &&
+    container.initializer === current &&
+    ts.isIdentifier(container.name)
+  ) {
+    assignedName = container.name.text;
+    const declList = container.parent;
+    if (declList && ts.isVariableDeclarationList(declList)) {
+      const scopeFlags = declList.flags & ts.NodeFlags.BlockScoped;
+      if (scopeFlags === ts.NodeFlags.Using || scopeFlags === ts.NodeFlags.AwaitUsing) {
+        autoDisposed = true;
+      }
+    }
+  } else if (
+    container &&
+    ts.isBinaryExpression(container) &&
+    container.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    container.right === current
+  ) {
+    const lhs = unwrapParens(container.left);
+    if (ts.isIdentifier(lhs)) {
+      assignedName = lhs.text;
+    }
+  }
+
+  return { assignedName, autoDisposed, inlineRestored };
+}
+
+/**
+ * Flags `jest.spyOn(...)` and `vi.spyOn(...)` calls when the test file never restores
+ * spies via `.mockRestore()` or `jest.restoreAllMocks()` / `vi.restoreAllMocks()`.
+ *
+ * Unrestored spies mutate shared objects, globals, and prototypes across tests,
+ * leaking mocked return values or implementations into unrelated test cases.
+ */
+export const spyNotRestored: Rule = (context) => {
+  const spySites: SpyCreationSite[] = [];
+  const mockRestoreIdentifiers = new Set<string>();
+  let hasGlobalRestore = false;
+  let hasGenericMockRestore = false;
+
+  walk(context.source, (node) => {
+    if (!ts.isCallExpression(node)) return;
+
+    if (isRestoreAllMocksExpression(node.expression)) {
+      hasGlobalRestore = true;
+      return;
+    }
+
+    if (
+      calleeName(node.expression) !== 'expect' &&
+      !isExpectOrAssertOuterCall(node) &&
+      node.arguments.some((arg) => isRestoreAllMocksExpression(arg))
+    ) {
+      hasGlobalRestore = true;
+      return;
+    }
+
+    const callee = unwrapParens(node.expression);
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'mockRestore') {
+      const receiver = unwrapTypeAndParens(callee.expression);
+      if (ts.isIdentifier(receiver)) {
+        mockRestoreIdentifiers.add(receiver.text);
+      } else if (!isInlineSpyOnChain(receiver)) {
+        hasGenericMockRestore = true;
+      }
+      return;
+    }
+
+    const framework = parseFrameworkSpyOnCall(node);
+    if (framework !== null) {
+      const { assignedName, autoDisposed, inlineRestored } = inspectSpyChainContext(node);
+      spySites.push({
+        node,
+        framework,
+        callLabel: formatSpyCallLabel(node, framework, context.source),
+        assignedName,
+        autoDisposed,
+        inlineRestored,
+      });
+    }
+  });
+
+  if (spySites.length === 0 || hasGlobalRestore) {
+    return [];
+  }
+
+  const assignedSpyNames = new Set<string>();
+  for (const site of spySites) {
+    if (site.assignedName !== null) {
+      assignedSpyNames.add(site.assignedName);
+    }
+  }
+
+  if (!hasGenericMockRestore) {
+    for (const target of mockRestoreIdentifiers) {
+      if (!assignedSpyNames.has(target)) {
+        hasGenericMockRestore = true;
+        break;
+      }
+    }
+  }
+
+  if (hasGenericMockRestore) {
+    return [];
+  }
+
+  const findings: Finding[] = [];
+  for (const site of spySites) {
+    if (site.autoDisposed || site.inlineRestored) continue;
+    if (site.assignedName !== null && mockRestoreIdentifiers.has(site.assignedName)) {
+      continue;
+    }
+
+    const restoreSuggestion =
+      site.assignedName !== null ? `${site.assignedName}.mockRestore()` : '.mockRestore()';
+
+    findings.push(
+      finding(
+        context,
+        site.node,
+        'spy-not-restored',
+        'P2',
+        `Spy created via ${site.callLabel} is never restored and may leak mocked behavior across tests.`,
+        `Restore the spy via ${restoreSuggestion} or add afterEach(() => { ${site.framework}.restoreAllMocks(); }) in this test file.`,
+      ),
+    );
+  }
+
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
@@ -4861,6 +5102,7 @@ export const RULE_CATALOG: readonly RuleDescriptor[] = [
   { id: 'unawaited-testing-library-async', severity: 'P1', rule: unawaitedTestingLibraryAsync },
   { id: 'broad-error-assertion', severity: 'P2', rule: broadErrorAssertion },
   { id: 'unverified-loop-assertion', severity: 'P2', rule: unverifiedLoopAssertion },
+  { id: 'spy-not-restored', severity: 'P2', rule: spyNotRestored },
 ];
 
 export function getRuleById(id: string): Rule | undefined {

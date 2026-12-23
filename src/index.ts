@@ -71,6 +71,7 @@ export {
   rules,
   sharedMutableTestState,
   skippedTest,
+  spyNotRestored,
   swallowedAssertionError,
   tautology,
   unawaitedTestingLibraryAsync,

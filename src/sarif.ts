@@ -87,6 +87,7 @@ export const RULE_DESCRIPTIONS: Record<string, string> = {
   'unawaited-testing-library-async': 'Testing Library waitFor/waitForElementToBeRemoved or findBy* query is used without await or .resolves/.rejects.',
   'broad-error-assertion': 'Error assertion matches any thrown exception or rejection without verifying error type, message, or pattern.',
   'unverified-loop-assertion': 'All assertions in the test run exclusively inside a loop without a non-empty collection guard or assertion plan.',
+  'spy-not-restored': 'Spy created via jest.spyOn() or vi.spyOn() is never restored with .mockRestore() or restoreAllMocks(), risking cross-test state pollution.',
   'unjustified-suppression': 'Inline suppression comment is missing required justification reason.',
   'unused-suppression': 'Inline suppression comment does not match any active finding on the target line.',
 };
