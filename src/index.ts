@@ -75,6 +75,7 @@ export {
   unawaitedTestingLibraryAsync,
   uninvokedMatcher,
   unreturnedPromiseAssertion,
+  unverifiedLoopAssertion,
   vacuousAssertion,
   weakMockCallAssertion,
 } from './rules';

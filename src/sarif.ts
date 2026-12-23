@@ -86,6 +86,7 @@ export const RULE_DESCRIPTIONS: Record<string, string> = {
   'mutable-clock-without-fake-timers': 'Assertion or comparison reads unmocked wall-clock time (Date.now(), new Date(), performance.now()) without fake-timer setup.',
   'unawaited-testing-library-async': 'Testing Library waitFor/waitForElementToBeRemoved or findBy* query is used without await or .resolves/.rejects.',
   'broad-error-assertion': 'Error assertion matches any thrown exception or rejection without verifying error type, message, or pattern.',
+  'unverified-loop-assertion': 'All assertions in the test run exclusively inside a loop without a non-empty collection guard or assertion plan.',
   'unjustified-suppression': 'Inline suppression comment is missing required justification reason.',
   'unused-suppression': 'Inline suppression comment does not match any active finding on the target line.',
 };

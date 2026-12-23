@@ -140,9 +140,10 @@ describe('analyzeFiles', () => {
 
     const result = analyzeFiles([a, b]);
     expect(result.filesAnalyzed).toBe(2);
-    expect(result.findings).toHaveLength(2);
+    expect(result.findings).toHaveLength(3);
     expect(result.findings.some((f) => f.rule === 'swallowed-assertion-error')).toBe(true);
     expect(result.findings.some((f) => f.rule === 'async-callback-in-sync-iterator')).toBe(true);
+    expect(result.findings.some((f) => f.rule === 'unverified-loop-assertion')).toBe(true);
 
     const singleRule = getRuleById('swallowed-assertion-error');
     expect(singleRule).toBeDefined();

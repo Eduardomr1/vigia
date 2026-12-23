@@ -4387,6 +4387,445 @@ export const broadErrorAssertion: Rule = (context) => {
   return findings;
 };
 
+function isStaticExpectUtilityCall(node: ts.CallExpression): boolean {
+  let current: ts.Expression = node.expression;
+  if (!ts.isPropertyAccessExpression(current)) return false;
+
+  const terminal = current.name.text;
+  while (ts.isPropertyAccessExpression(current)) {
+    current = current.expression;
+  }
+
+  if (!ts.isIdentifier(current) || current.text !== 'expect') {
+    return false;
+  }
+
+  // Only expect.unreachable() / expect.fail() act as assertions; expect.any(),
+  // expect.objectContaining(), expect.assertions(), expect.extend(), etc. do not.
+  return terminal !== 'unreachable' && terminal !== 'fail';
+}
+
+function isRealAssertionCall(
+  node: ts.CallExpression,
+  assertionHelpers?: ReadonlySet<string>,
+): boolean {
+  if (isAssertionPlanCall(node) || isStaticExpectUtilityCall(node)) {
+    return false;
+  }
+  return isBareAssertCall(node) || isOuterAssertionCallNode(node, assertionHelpers);
+}
+
+function isNonEmptyArrayLiteral(expr: ts.Expression): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (!ts.isArrayLiteralExpression(unwrapped)) return false;
+  return unwrapped.elements.some((el) => !ts.isSpreadElement(el));
+}
+
+function isNonEmptyObjectLiteral(expr: ts.Expression): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (!ts.isObjectLiteralExpression(unwrapped)) return false;
+  return unwrapped.properties.some((prop) => !ts.isSpreadAssignment(prop));
+}
+
+const OBJECT_ITERABLE_HELPERS = new Set(['keys', 'values', 'entries']);
+
+function isGuaranteedNonEmptyIterable(expr: ts.Expression): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (isNonEmptyArrayLiteral(unwrapped)) return true;
+
+  if (
+    ts.isCallExpression(unwrapped) &&
+    ts.isPropertyAccessExpression(unwrapped.expression) &&
+    ts.isIdentifier(unwrapped.expression.expression) &&
+    unwrapped.expression.expression.text === 'Object' &&
+    OBJECT_ITERABLE_HELPERS.has(unwrapped.expression.name.text) &&
+    unwrapped.arguments[0] !== undefined
+  ) {
+    const arg = unwrapped.arguments[0];
+    return isNonEmptyObjectLiteral(arg) || isNonEmptyArrayLiteral(arg);
+  }
+
+  if (
+    ts.isNewExpression(unwrapped) &&
+    ts.isIdentifier(unwrapped.expression) &&
+    (unwrapped.expression.text === 'Set' || unwrapped.expression.text === 'Map') &&
+    unwrapped.arguments?.[0] !== undefined
+  ) {
+    return isNonEmptyArrayLiteral(unwrapped.arguments[0]);
+  }
+
+  return false;
+}
+
+function isGuaranteedNonEmptyForInTarget(expr: ts.Expression): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  return isNonEmptyObjectLiteral(unwrapped) || isNonEmptyArrayLiteral(unwrapped);
+}
+
+function parseNumericLiteralValue(expr: ts.Expression): number | null {
+  const unwrapped = unwrapParens(expr);
+  if (ts.isNumericLiteral(unwrapped)) {
+    const num = Number(unwrapped.text);
+    return Number.isFinite(num) ? num : null;
+  }
+  if (
+    ts.isPrefixUnaryExpression(unwrapped) &&
+    unwrapped.operator === ts.SyntaxKind.MinusToken &&
+    ts.isNumericLiteral(unwrapped.operand)
+  ) {
+    const num = -Number(unwrapped.operand.text);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+}
+
+function isGuaranteedNonEmptyForStatement(node: ts.ForStatement): boolean {
+  if (!node.condition) return true;
+  if (!node.initializer || !ts.isVariableDeclarationList(node.initializer)) return false;
+  if (node.initializer.declarations.length !== 1) return false;
+
+  const decl = node.initializer.declarations[0];
+  if (!decl || !ts.isIdentifier(decl.name) || !decl.initializer) return false;
+
+  const initValue = parseNumericLiteralValue(decl.initializer);
+  if (initValue === null) return false;
+
+  const cond = unwrapParens(node.condition);
+  if (!ts.isBinaryExpression(cond)) return false;
+
+  const left = unwrapParens(cond.left);
+  const right = unwrapParens(cond.right);
+  if (!ts.isIdentifier(left) || left.text !== decl.name.text) return false;
+
+  const limitValue = parseNumericLiteralValue(right);
+  if (limitValue === null) return false;
+
+  switch (cond.operatorToken.kind) {
+    case ts.SyntaxKind.LessThanToken:
+      return initValue < limitValue;
+    case ts.SyntaxKind.LessThanEqualsToken:
+      return initValue <= limitValue;
+    case ts.SyntaxKind.GreaterThanToken:
+      return initValue > limitValue;
+    case ts.SyntaxKind.GreaterThanEqualsToken:
+      return initValue >= limitValue;
+    case ts.SyntaxKind.ExclamationEqualsToken:
+    case ts.SyntaxKind.ExclamationEqualsEqualsToken:
+      return initValue !== limitValue;
+    default:
+      return false;
+  }
+}
+
+function isLengthOrSizeAccess(expr: ts.Expression): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  return (
+    ts.isPropertyAccessExpression(unwrapped) &&
+    (unwrapped.name.text === 'length' || unwrapped.name.text === 'size')
+  );
+}
+
+function isEmptyCollectionCondition(expr: ts.Expression): boolean {
+  const unwrapped = unwrapParens(expr);
+
+  if (
+    ts.isPrefixUnaryExpression(unwrapped) &&
+    unwrapped.operator === ts.SyntaxKind.ExclamationToken
+  ) {
+    return isLengthOrSizeAccess(unwrapped.operand);
+  }
+
+  if (ts.isBinaryExpression(unwrapped)) {
+    const op = unwrapped.operatorToken.kind;
+    if (
+      op === ts.SyntaxKind.BarBarToken ||
+      op === ts.SyntaxKind.AmpersandAmpersandToken
+    ) {
+      return (
+        isEmptyCollectionCondition(unwrapped.left) ||
+        isEmptyCollectionCondition(unwrapped.right)
+      );
+    }
+
+    const leftVal = parseNumericLiteralValue(unwrapped.left);
+    const rightVal = parseNumericLiteralValue(unwrapped.right);
+
+    if (isLengthOrSizeAccess(unwrapped.left) && rightVal !== null) {
+      if (
+        (op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          op === ts.SyntaxKind.EqualsEqualsToken ||
+          op === ts.SyntaxKind.LessThanEqualsToken) &&
+        rightVal === 0
+      ) {
+        return true;
+      }
+      if (op === ts.SyntaxKind.LessThanToken && rightVal >= 1) {
+        return true;
+      }
+    }
+
+    if (isLengthOrSizeAccess(unwrapped.right) && leftVal !== null) {
+      if (
+        (op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          op === ts.SyntaxKind.EqualsEqualsToken ||
+          op === ts.SyntaxKind.GreaterThanEqualsToken) &&
+        leftVal === 0
+      ) {
+        return true;
+      }
+      if (op === ts.SyntaxKind.GreaterThanToken && leftVal >= 1) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function isNonEmptyCollectionCondition(expr: ts.Expression): boolean {
+  const unwrapped = unwrapParens(expr);
+  if (isLengthOrSizeAccess(unwrapped)) return true;
+
+  if (ts.isBinaryExpression(unwrapped)) {
+    const op = unwrapped.operatorToken.kind;
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      return (
+        isNonEmptyCollectionCondition(unwrapped.left) ||
+        isNonEmptyCollectionCondition(unwrapped.right)
+      );
+    }
+
+    const leftVal = parseNumericLiteralValue(unwrapped.left);
+    const rightVal = parseNumericLiteralValue(unwrapped.right);
+
+    if (isLengthOrSizeAccess(unwrapped.left) && rightVal !== null) {
+      if (
+        (op === ts.SyntaxKind.GreaterThanToken ||
+          op === ts.SyntaxKind.ExclamationEqualsToken ||
+          op === ts.SyntaxKind.ExclamationEqualsEqualsToken) &&
+        rightVal === 0
+      ) {
+        return true;
+      }
+      if (op === ts.SyntaxKind.GreaterThanEqualsToken && rightVal >= 1) {
+        return true;
+      }
+    }
+
+    if (isLengthOrSizeAccess(unwrapped.right) && leftVal !== null) {
+      if (
+        (op === ts.SyntaxKind.LessThanToken ||
+          op === ts.SyntaxKind.ExclamationEqualsToken ||
+          op === ts.SyntaxKind.ExclamationEqualsEqualsToken) &&
+        leftVal === 0
+      ) {
+        return true;
+      }
+      if (op === ts.SyntaxKind.LessThanEqualsToken && leftVal >= 1) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function isLoopIteratorCall(
+  node: ts.CallExpression,
+): { method: 'forEach' | 'map'; receiver: ts.Expression; callback: ts.ArrowFunction | ts.FunctionExpression } | null {
+  if (!ts.isPropertyAccessExpression(node.expression)) return null;
+  const method = node.expression.name.text;
+  if (method !== 'forEach' && method !== 'map') return null;
+
+  const firstArg = node.arguments[0];
+  if (!firstArg || (!ts.isArrowFunction(firstArg) && !ts.isFunctionExpression(firstArg))) {
+    return null;
+  }
+
+  return {
+    method,
+    receiver: node.expression.expression,
+    callback: firstArg,
+  };
+}
+
+function hasNonEmptyThrowGuardOutsideLoops(body: ts.Node): boolean {
+  let guarded = false;
+
+  function visit(node: ts.Node): void {
+    if (guarded) return;
+    if (node !== body) {
+      if (ts.isCallExpression(node) && (isTestCall(node) || isSuiteCall(node))) return;
+      if (isFunctionWithBody(node)) return;
+      if (
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node)
+      ) {
+        return;
+      }
+      if (ts.isCallExpression(node) && isLoopIteratorCall(node) !== null) {
+        return;
+      }
+    }
+
+    if (ts.isIfStatement(node)) {
+      if (
+        isEmptyCollectionCondition(node.expression) &&
+        hasFailureGuard(node.thenStatement)
+      ) {
+        guarded = true;
+        return;
+      }
+      if (
+        node.elseStatement &&
+        isNonEmptyCollectionCondition(node.expression) &&
+        hasFailureGuard(node.elseStatement)
+      ) {
+        guarded = true;
+        return;
+      }
+    }
+
+    node.forEachChild(visit);
+  }
+
+  visit(body);
+  return guarded;
+}
+
+/**
+ * Flags tests where every assertion executes exclusively inside a loop
+ * (`for`, `for...of`, `for...in`, `while`, `.forEach()`, `.map()`) without any
+ * non-empty guard outside the loop (`expect.assertions()`, `expect.hasAssertions()`,
+ * a non-loop assertion, `if (...length === 0) throw`, or a non-empty inline literal).
+ *
+ * When the iterated collection is empty at runtime, zero assertions execute and
+ * the test passes green silently.
+ */
+export const unverifiedLoopAssertion: Rule = (context) => {
+  const findings: Finding[] = [];
+
+  walk(context.source, (node) => {
+    if (!isTestCall(node) || isCurriedCallPrefix(node)) return;
+    const body = bodyOf(node);
+    if (!body) return;
+
+    if (hasAssertionPlanGuard(body)) return;
+    if (hasNonEmptyThrowGuardOutsideLoops(body)) return;
+
+    const state: {
+      totalAssertions: number;
+      hasOutsideAssertion: boolean;
+      firstUnverifiedLoop: { node: ts.Node; label: string } | null;
+    } = {
+      totalAssertions: 0,
+      hasOutsideAssertion: false,
+      firstUnverifiedLoop: null,
+    };
+
+    function visit(
+      current: ts.Node,
+      enclosingUnverifiedLoop: { node: ts.Node; label: string } | null,
+    ): void {
+      if (state.hasOutsideAssertion) return;
+
+      if (current !== body && ts.isCallExpression(current) && !isCurriedCallPrefix(current)) {
+        if (isTestCall(current) || isSuiteCall(current)) return;
+      }
+
+      if (ts.isCallExpression(current)) {
+        if (isRealAssertionCall(current, context.assertionHelpers)) {
+          state.totalAssertions += 1;
+          if (enclosingUnverifiedLoop === null) {
+            state.hasOutsideAssertion = true;
+          } else {
+            state.firstUnverifiedLoop ??= enclosingUnverifiedLoop;
+          }
+          return;
+        }
+
+        const iterCall = isLoopIteratorCall(current);
+        if (iterCall !== null) {
+          visit(iterCall.receiver, enclosingUnverifiedLoop);
+          for (let i = 1; i < current.arguments.length; i += 1) {
+            const extraArg = current.arguments[i];
+            if (extraArg) visit(extraArg, enclosingUnverifiedLoop);
+          }
+          const isSafe = isGuaranteedNonEmptyIterable(iterCall.receiver);
+          const nextLoop =
+            enclosingUnverifiedLoop ??
+            (isSafe ? null : { node: current, label: `.${iterCall.method}()` });
+          visit(iterCall.callback.body, nextLoop);
+          return;
+        }
+      }
+
+      if (ts.isForStatement(current)) {
+        if (current.initializer) visit(current.initializer, enclosingUnverifiedLoop);
+        if (current.condition) visit(current.condition, enclosingUnverifiedLoop);
+        if (current.incrementor) visit(current.incrementor, enclosingUnverifiedLoop);
+        const isSafe = isGuaranteedNonEmptyForStatement(current);
+        const nextLoop =
+          enclosingUnverifiedLoop ?? (isSafe ? null : { node: current, label: 'for loop' });
+        visit(current.statement, nextLoop);
+        return;
+      }
+
+      if (ts.isForOfStatement(current)) {
+        visit(current.expression, enclosingUnverifiedLoop);
+        const isSafe = isGuaranteedNonEmptyIterable(current.expression);
+        const nextLoop =
+          enclosingUnverifiedLoop ?? (isSafe ? null : { node: current, label: 'for...of loop' });
+        visit(current.statement, nextLoop);
+        return;
+      }
+
+      if (ts.isForInStatement(current)) {
+        visit(current.expression, enclosingUnverifiedLoop);
+        const isSafe = isGuaranteedNonEmptyForInTarget(current.expression);
+        const nextLoop =
+          enclosingUnverifiedLoop ?? (isSafe ? null : { node: current, label: 'for...in loop' });
+        visit(current.statement, nextLoop);
+        return;
+      }
+
+      if (ts.isWhileStatement(current)) {
+        visit(current.expression, enclosingUnverifiedLoop);
+        const isSafe = unwrapParens(current.expression).kind === ts.SyntaxKind.TrueKeyword;
+        const nextLoop =
+          enclosingUnverifiedLoop ?? (isSafe ? null : { node: current, label: 'while loop' });
+        visit(current.statement, nextLoop);
+        return;
+      }
+
+      current.forEachChild((child) => visit(child, enclosingUnverifiedLoop));
+    }
+
+    visit(body, null);
+
+    if (
+      state.totalAssertions > 0 &&
+      !state.hasOutsideAssertion &&
+      state.firstUnverifiedLoop !== null
+    ) {
+      findings.push(
+        finding(
+          context,
+          state.firstUnverifiedLoop.node,
+          'unverified-loop-assertion',
+          'P2',
+          `All assertions in test "${titleOf(node)}" run inside ${state.firstUnverifiedLoop.label} without a non-empty guard or assertion plan.`,
+          'Assert that the collection is non-empty before the loop (e.g. expect(items.length).toBeGreaterThan(0)), guard with if (items.length === 0) throw, or declare expect.hasAssertions() / expect.assertions(n).',
+        ),
+      );
+    }
+  });
+
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
@@ -4421,6 +4860,7 @@ export const RULE_CATALOG: readonly RuleDescriptor[] = [
   { id: 'mutable-clock-without-fake-timers', severity: 'P2', rule: mutableClockWithoutFakeTimers },
   { id: 'unawaited-testing-library-async', severity: 'P1', rule: unawaitedTestingLibraryAsync },
   { id: 'broad-error-assertion', severity: 'P2', rule: broadErrorAssertion },
+  { id: 'unverified-loop-assertion', severity: 'P2', rule: unverifiedLoopAssertion },
 ];
 
 export function getRuleById(id: string): Rule | undefined {

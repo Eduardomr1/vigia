@@ -28,6 +28,7 @@ import {
   unawaitedTestingLibraryAsync,
   uninvokedMatcher,
   unreturnedPromiseAssertion,
+  unverifiedLoopAssertion,
   vacuousAssertion,
   weakMockCallAssertion,
 } from './rules';
@@ -4027,13 +4028,202 @@ describe('broadErrorAssertion', () => {
   });
 });
 
+describe('unverifiedLoopAssertion', () => {
+  describe('positive cases', () => {
+    it('flags tests where all assertions live inside for, for..of, for..in, while, .forEach(), or .map()', () => {
+      const result = findings(
+        `it('checks via classic for loop', () => {
+           for (let i = 0; i < items.length; i += 1) {
+             expect(items[i]).toBeDefined();
+           }
+         });
+
+         it('checks via for..of loop', () => {
+           for (const item of fetchItems()) {
+             expect(item.valid).toBe(true);
+           }
+         });
+
+         it('checks via for..in loop', () => {
+           for (const key in responseMap) {
+             expect(responseMap[key]).toBeTruthy();
+           }
+         });
+
+         it('checks via while loop', () => {
+           while (cursor.hasNext()) {
+             expect(cursor.next()).toBeDefined();
+           }
+         });
+
+         it('checks via forEach', () => {
+           items.forEach((item) => {
+             expect(item.active).toBe(true);
+           });
+         });
+
+         it('checks via map', async () => {
+           await Promise.all(
+             items.map(async (item) => {
+               expect(await validate(item)).toBe(true);
+             }),
+           );
+         });`,
+        [unverifiedLoopAssertion],
+      );
+
+      expect(result).toHaveLength(6);
+      expect(result.every((f) => f.rule === 'unverified-loop-assertion')).toBe(true);
+      expect(result.every((f) => f.severity === 'P2')).toBe(true);
+      expect(result[0]?.message).toContain('for loop');
+      expect(result[1]?.message).toContain('for...of loop');
+      expect(result[2]?.message).toContain('for...in loop');
+      expect(result[3]?.message).toContain('while loop');
+      expect(result[4]?.message).toContain('.forEach()');
+      expect(result[5]?.message).toContain('.map()');
+    });
+
+    it('flags empty inline literals, spread-only arrays, non-throwing length return guards, and expect.any() outside loops', () => {
+      const result = findings(
+        `it('iterates empty array literal', () => {
+           [].forEach((x) => {
+             expect(x).toBeDefined();
+           });
+         });
+
+         it('iterates spread-only array', () => {
+           for (const x of [...dynamicItems]) {
+             expect(x).toBeDefined();
+           }
+         });
+
+         it('returns instead of throwing when empty', () => {
+           if (items.length === 0) return;
+           for (const item of items) {
+             expect(item).toBeDefined();
+           }
+         });
+
+         it('only defines asymmetric matcher outside loop', () => {
+           const shape = { id: expect.any(Number) };
+           items.forEach((item) => {
+             expect(item).toEqual(shape);
+           });
+         });`,
+        [unverifiedLoopAssertion],
+      );
+
+      expect(result).toHaveLength(4);
+      expect(result.every((f) => f.rule === 'unverified-loop-assertion')).toBe(true);
+    });
+  });
+
+  describe('safe patterns (no false positives)', () => {
+    it('accepts expect.assertions, expect.hasAssertions, outside assertions, and throw-on-empty guards', () => {
+      expect(
+        findings(
+          `it('guarded by expect.assertions', () => {
+             expect.assertions(2);
+             for (const item of items) {
+               expect(item.valid).toBe(true);
+             }
+           });
+
+           it('guarded by expect.hasAssertions', () => {
+             expect.hasAssertions();
+             items.forEach((item) => {
+               expect(item.valid).toBe(true);
+             });
+           });
+
+           it('guarded by a non-loop assertion', () => {
+             expect(items.length).toBeGreaterThan(0);
+             for (const item of items) {
+               expect(item.valid).toBe(true);
+             }
+           });
+
+           it('guarded by if (items.length === 0) throw', () => {
+             if (items.length === 0) throw new Error('expected non-empty items');
+             for (const item of items) {
+               expect(item.valid).toBe(true);
+             }
+           });
+
+           it('guarded by !items.size or reversed comparison with throw', () => {
+             if (!resultSet.size) {
+               throw new Error('empty set');
+             }
+             for (const entry of resultSet) {
+               expect(entry).toBeDefined();
+             }
+           });
+
+           it('guarded by positive length check with else throw', () => {
+             if (items.length > 0) {
+               items.forEach((item) => {
+                 expect(item.ok).toBe(true);
+               });
+             } else {
+               throw new Error('no items');
+             }
+           });`,
+          [unverifiedLoopAssertion],
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts non-empty inline array/object literals, static bounded for loops, do..while, and tests with zero assertions', () => {
+      expect(
+        findings(
+          `it('iterates non-empty inline array literal with forEach and map', () => {
+             [1, 2, 3].forEach((n) => {
+               expect(double(n)).toBe(n * 2);
+             });
+             (['a', 'b'] as const).map((s) => expect(s.length).toBe(1));
+           });
+
+           it('iterates non-empty inline array literal with for..of and object literal with for..in', () => {
+             for (const label of ['alpha', 'beta']) {
+               expect(format(label)).toContain(label);
+             }
+             for (const key in { first: 1, second: 2 }) {
+               expect(key.length).toBeGreaterThan(0);
+             }
+           });
+
+           it('uses static positive for-loop bounds and do..while', () => {
+             for (let i = 0; i < 3; i += 1) {
+               expect(compute(i)).toBeGreaterThanOrEqual(0);
+             }
+             do {
+               expect(step()).toBe(true);
+             } while (hasMore());
+           });
+
+           it('maps values inside an outer assertion', () => {
+             expect(items.map((item) => item.id)).toEqual(['1', '2']);
+           });
+
+           it('does not duplicate no-assertion when there are zero assertions', () => {
+             for (const item of items) {
+               processItem(item);
+             }
+           });`,
+          [unverifiedLoopAssertion],
+        ),
+      ).toEqual([]);
+    });
+  });
+});
+
 describe('RULE_CATALOG & getRuleById', () => {
-  it('registers all 27 AST rules with unique IDs aligned with rules array', () => {
-    expect(RULE_CATALOG).toHaveLength(27);
-    expect(rules).toHaveLength(27);
+  it('registers all 28 AST rules with unique IDs aligned with rules array', () => {
+    expect(RULE_CATALOG).toHaveLength(28);
+    expect(rules).toHaveLength(28);
 
     const ids = RULE_CATALOG.map((entry) => entry.id);
-    expect(new Set(ids).size).toBe(27);
+    expect(new Set(ids).size).toBe(28);
     expect(RULE_CATALOG.map((entry) => entry.rule)).toEqual(rules);
   });
 
@@ -4048,6 +4238,7 @@ describe('RULE_CATALOG & getRuleById', () => {
     expect(getRuleById('mutable-clock-without-fake-timers')).toBe(mutableClockWithoutFakeTimers);
     expect(getRuleById('unawaited-testing-library-async')).toBe(unawaitedTestingLibraryAsync);
     expect(getRuleById('broad-error-assertion')).toBe(broadErrorAssertion);
+    expect(getRuleById('unverified-loop-assertion')).toBe(unverifiedLoopAssertion);
     expect(getRuleById('no-assertion')).toBe(noAssertion);
     expect(getRuleById('non-existent-rule')).toBeUndefined();
   });
