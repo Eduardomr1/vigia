@@ -4,6 +4,7 @@ import path from 'node:path';
 import { parseArgs, resolveFailOn, runCli, shouldFail } from './cli';
 import {
   countBySeverity,
+  formatGithubAnnotations,
   renderCodeframeSnippet,
   renderExecutiveTable,
   renderJson,
@@ -171,6 +172,46 @@ describe('CLI formatting and options', () => {
     expect(parsed.summary.filesAnalyzed).toBe(1);
     expect(parsed.summary.totalFindings).toBe(0);
     expect(Array.isArray(parsed.findings)).toBe(true);
+  });
+
+  it('outputs empty string via --format github when no findings exist and writes annotations with -o', () => {
+    const clean = runCli(['--files', 'src/report.test.ts', '--format', 'github'], {
+      writeStdout: false,
+    });
+    expect(clean.exitCode).toBe(0);
+    expect(clean.outputText).toBe('');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vigia-gh-'));
+    try {
+      const fixture = path.join(tmpDir, 'bad.test.ts');
+      fs.writeFileSync(
+        fixture,
+        [
+          "describe('gh', () => {",
+          "  it('empty', () => {});",
+          "  it('broad', () => { expect(() => boom()).toThrow(); });",
+          "  it.skip('skipped', () => { expect(compute()).toBe(1); });",
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const outFile = path.join(tmpDir, 'annotations.txt');
+      const res = runCli(['--files', fixture, '--format=GITHUB', '-o', outFile], {
+        writeStdout: false,
+      });
+      expect(res.exitCode).toBe(1);
+      expect(res.outputFile).toBe(outFile);
+      const written = fs.readFileSync(outFile, 'utf8');
+      expect(written).toContain('::error file=');
+      expect(written).toContain('title=vigia (no-assertion)::');
+      expect(written).toContain('::warning file=');
+      expect(written).toContain('title=vigia (broad-error-assertion)::');
+      expect(written).toContain('::notice file=');
+      expect(written).toContain('title=vigia (skipped-test)::');
+      expect(written).not.toContain('\\');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('parses --fail-on flags correctly', () => {
@@ -385,6 +426,74 @@ describe('renderRuleCatalog', () => {
     const md = renderRuleCatalog(RULE_CATALOG, 'markdown');
     expect(md).toContain(`## Vigía AST Rule Catalog (${RULE_CATALOG.length} rules)`);
     expect(md).toContain('| `no-assertion` | **P1** |');
+  });
+});
+
+describe('formatGithubAnnotations', () => {
+  it('returns an empty string when there are no findings', () => {
+    expect(formatGithubAnnotations({ findings: [], filesAnalyzed: 3 })).toBe('');
+  });
+
+  it('maps P1 -> error, P2 -> warning, and P3 -> notice with exact annotation syntax', () => {
+    const output = formatGithubAnnotations({
+      filesAnalyzed: 2,
+      findings: [
+        finding({
+          rule: 'no-assertion',
+          severity: 'P1',
+          file: 'src\\auth.test.ts',
+          line: 10,
+          column: 3,
+          message: 'Test "x" contains no assertion.',
+          hint: 'Add an expect.',
+        }),
+        finding({
+          rule: 'broad-error-assertion',
+          severity: 'P2',
+          file: 'src/parser.test.ts',
+          line: 22,
+          column: 5,
+          message: 'Broad error assertion.',
+          hint: 'Pass an error matcher.',
+        }),
+        finding({
+          rule: 'skipped-test',
+          severity: 'P3',
+          file: 'src/legacy.test.ts',
+          line: 4,
+          column: 1,
+          message: '"legacy" is skipped.',
+          hint: 'Re-enable or delete.',
+        }),
+      ],
+    });
+
+    expect(output.split('\n')).toEqual([
+      '::error file=src/auth.test.ts,line=10,col=3,title=vigia (no-assertion)::Test "x" contains no assertion. Hint: Add an expect.',
+      '::warning file=src/parser.test.ts,line=22,col=5,title=vigia (broad-error-assertion)::Broad error assertion. Hint: Pass an error matcher.',
+      '::notice file=src/legacy.test.ts,line=4,col=1,title=vigia (skipped-test)::"legacy" is skipped. Hint: Re-enable or delete.',
+    ]);
+  });
+
+  it('escapes %, CR, LF, colons, and commas in properties, escapes %, CR, LF in data, and clamps coordinates', () => {
+    const output = formatGithubAnnotations({
+      filesAnalyzed: 1,
+      findings: [
+        finding({
+          rule: 'custom:rule,100%',
+          severity: 'P2',
+          file: 'C:\\repo\\100%,a:b\\test\r\nfile.test.ts',
+          line: 0,
+          column: Number.NaN,
+          message: '100% failed\r\nline 2',
+          hint: 'Fix 50%\nnow\rplease',
+        }),
+      ],
+    });
+
+    expect(output).toBe(
+      '::warning file=C%3A/repo/100%25%2Ca%3Ab/test%0D%0Afile.test.ts,line=1,col=1,title=vigia (custom%3Arule%2C100%25)::100%25 failed%0D%0Aline 2 Hint: Fix 50%25%0Anow%0Dplease',
+    );
   });
 });
 

@@ -260,4 +260,24 @@ describe('applySuppressions', () => {
     expect(findings.filter((f) => f.rule === 'unawaited-testing-library-async')).toHaveLength(0);
     expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
   });
+
+  it('suppresses broad-error-assertion and unverified-loop-assertion with valid justification', () => {
+    const code = `
+      it('accepts generic third-party error intentionally', () => {
+        // vigia-ignore-next-line broad-error-assertion -- vendor error message varies across OS locales
+        expect(() => parseLocale()).toThrow();
+      });
+
+      it('iterates dynamic fixtures intentionally', () => {
+        // vigia-ignore-next-line unverified-loop-assertion -- fixture array validated by test setup
+        fixtures.forEach((item) => {
+          expect(item.ok).toBe(true);
+        });
+      });
+    `;
+    const findings = analyzeSource('test.spec.ts', code);
+    expect(findings.filter((f) => f.rule === 'broad-error-assertion')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'unverified-loop-assertion')).toHaveLength(0);
+    expect(findings.filter((f) => f.rule === 'unused-suppression')).toHaveLength(0);
+  });
 });

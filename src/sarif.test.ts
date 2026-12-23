@@ -744,6 +744,52 @@ describe('CLI --format sarif and output options (-o, --output)', () => {
       expect(driverRules[0]?.defaultConfiguration.level).toBe('error');
       expect(parsed.runs[0]?.results).toHaveLength(2);
     });
+
+    it('serializes broad-error-assertion and unverified-loop-assertion with OASIS SARIF v2.1.0 schema compliance', () => {
+      const fixtureFile = path.join(tmpDir, 'broad-and-loop.test.ts');
+      fs.writeFileSync(
+        fixtureFile,
+        `describe('rules 27 and 28', () => {
+          it('uses broad throw matcher', () => {
+            expect(() => parseInput('')).toThrow();
+          });
+          it('only asserts inside unguarded loop', () => {
+            for (const item of fetchItems()) {
+              expect(item.valid).toBe(true);
+            }
+          });
+        });`,
+        'utf8',
+      );
+
+      const cliResult = runCli(
+        [
+          '--files',
+          fixtureFile,
+          '--only-rules',
+          'broad-error-assertion,unverified-loop-assertion',
+          '--format',
+          'sarif',
+          '--fail-on',
+          'p2',
+        ],
+        { writeStdout: false },
+      );
+      expect(cliResult.exitCode).toBe(1);
+
+      const parsed = JSON.parse(cliResult.outputText) as SarifLog;
+      expect(validateSarifCompliance(parsed).valid).toBe(true);
+      const driverRules = parsed.runs[0]?.tool.driver.rules ?? [];
+      expect(driverRules).toHaveLength(2);
+      expect(driverRules.some((r) => r.id === 'broad-error-assertion')).toBe(true);
+      expect(driverRules.some((r) => r.id === 'unverified-loop-assertion')).toBe(true);
+      expect.hasAssertions();
+      for (const rule of driverRules) {
+        expect(rule.shortDescription.text).not.toContain('Test quality rule:');
+        expect(rule.defaultConfiguration.level).toBe('warning');
+      }
+      expect(parsed.runs[0]?.results).toHaveLength(2);
+    });
   });
 });
 

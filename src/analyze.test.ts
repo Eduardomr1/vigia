@@ -259,6 +259,43 @@ describe('analyzeFiles', () => {
     expect(filtered.findings[0]?.rule).toBe('weak-mock-call-assertion');
   });
 
+  it('detects broad-error-assertion and unverified-loop-assertion in multi-file fixture analysis', () => {
+    const a = write(
+      'broad-error.test.ts',
+      `it('accepts any thrown error', async () => {
+         expect(() => parse('')).toThrow();
+         await assert.rejects(fetchRemote());
+         expect(() => safeCall()).not.toThrow();
+       });`,
+    );
+    const b = write(
+      'loop-only.test.ts',
+      `it('checks dynamic list in forEach without guard', () => {
+         items.forEach((item) => {
+           expect(item.ready).toBe(true);
+         });
+       });
+       it('checks static inline array safely', () => {
+         [1, 2].forEach((n) => {
+           expect(n).toBeGreaterThan(0);
+         });
+       });`,
+    );
+
+    const broadRule = getRuleById('broad-error-assertion');
+    const loopRule = getRuleById('unverified-loop-assertion');
+    expect(broadRule).toBeDefined();
+    expect(loopRule).toBeDefined();
+
+    const result = analyzeFiles([a, b], {
+      rules: [broadRule, loopRule].filter((r): r is NonNullable<typeof r> => r !== undefined),
+    });
+    expect(result.filesAnalyzed).toBe(2);
+    expect(result.findings).toHaveLength(3);
+    expect(result.findings.filter((f) => f.rule === 'broad-error-assertion')).toHaveLength(2);
+    expect(result.findings.filter((f) => f.rule === 'unverified-loop-assertion')).toHaveLength(1);
+  });
+
   it('applies specific rules when given', () => {
     const a = write('a.test.ts', `it.skip('omitida', () => { expect(1).toBe(2); });`);
     expect(analyzeFiles([a], { rules: [] }).findings).toEqual([]);
@@ -425,6 +462,8 @@ describe('CLI integration: codeframes, --list-rules, and --quiet', () => {
     expect(payload.totalRules).toBe(RULE_CATALOG.length);
     expect(payload.rules.some((r) => r.id === 'shared-mutable-test-state')).toBe(true);
     expect(payload.rules.some((r) => r.id === 'mutable-clock-without-fake-timers')).toBe(true);
+    expect(payload.rules.some((r) => r.id === 'broad-error-assertion')).toBe(true);
+    expect(payload.rules.some((r) => r.id === 'unverified-loop-assertion')).toBe(true);
   });
 
   it('auto-discovers .vigiarc.json, applies ignore globs, rule overrides, and CLI rule flags', () => {
@@ -607,5 +646,36 @@ describe('CLI integration: codeframes, --list-rules, and --quiet', () => {
     write('.vigiarc.json', JSON.stringify({ maxFindings: 1 }));
     const configBudget = runCli([dir, '--format', 'json'], { writeStdout: false });
     expect(configBudget.exitCode).toBe(1);
+  });
+
+  it('emits GitHub Actions annotations via --format github across P1, P2, and P3 findings', () => {
+    const file = write(
+      'annotations.test.ts',
+      [
+        "describe('annotations', () => {",
+        "  it('empty test', () => {});",
+        "  it('broad throw', () => { expect(() => failNow()).toThrow(); });",
+        "  it('loop only', () => { items.forEach((x) => { expect(x).toBeDefined(); }); });",
+        "  it.skip('deferred', () => { expect(getValue()).toBe(1); });",
+        '});',
+      ].join('\n'),
+    );
+
+    const res = runCli(['--files', file, '--format', 'github'], { writeStdout: false });
+    expect(res.exitCode).toBe(1);
+    const lines = res.outputText.trim().split('\n');
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toMatch(
+      /^::error file=.*annotations\.test\.ts,line=2,col=3,title=vigia \(no-assertion\)::.* Hint: /,
+    );
+    expect(lines[1]).toMatch(
+      /^::warning file=.*annotations\.test\.ts,line=3,col=29,title=vigia \(broad-error-assertion\)::.* Hint: /,
+    );
+    expect(lines[2]).toMatch(
+      /^::warning file=.*annotations\.test\.ts,line=4,col=27,title=vigia \(unverified-loop-assertion\)::.* Hint: /,
+    );
+    expect(lines[3]).toMatch(
+      /^::notice file=.*annotations\.test\.ts,line=5,col=3,title=vigia \(skipped-test\)::.* Hint: /,
+    );
   });
 });
