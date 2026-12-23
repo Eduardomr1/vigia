@@ -5067,6 +5067,1416 @@ export const spyNotRestored: Rule = (context) => {
   return findings;
 };
 
+type GlobalMutationKind = 'env' | 'global' | 'chdir' | 'prototype';
+
+interface GlobalMutationTarget {
+  readonly kind: GlobalMutationKind;
+  readonly targetKey: string | null;
+  readonly rootGroup: string | null;
+  readonly label: string;
+}
+
+interface CleanupCapabilities {
+  cleanAllEnv: boolean;
+  readonly cleanEnvKeys: Set<string>;
+  cleanAllGlobals: boolean;
+  readonly cleanGlobalPaths: Set<string>;
+  cleanChdir: boolean;
+  readonly cleanPrototypeOwners: Set<string>;
+  readonly cleanPrototypeKeys: Set<string>;
+}
+
+interface SnapshotRegistry {
+  readonly envWhole: Set<string>;
+  readonly envKeys: Map<string, string>;
+  readonly cwd: Set<string>;
+  readonly globals: Map<string, string>;
+  readonly prototypes: Map<string, { readonly owner: string; readonly prop: string | null }>;
+}
+
+const GLOBAL_ENV_HOSTS = new Set(['globalThis', 'global', 'window']);
+const ENV_SETUP_HOOKS = new Set(['beforeEach', 'beforeAll', 'before']);
+const ENV_CLEANUP_HOOKS = new Set(['afterEach', 'afterAll', 'after']);
+const BUILTIN_PROTOTYPE_OWNERS = new Set([
+  'Object',
+  'Function',
+  'Boolean',
+  'Symbol',
+  'Error',
+  'AggregateError',
+  'EvalError',
+  'RangeError',
+  'ReferenceError',
+  'SyntaxError',
+  'TypeError',
+  'URIError',
+  'Number',
+  'BigInt',
+  'Date',
+  'String',
+  'RegExp',
+  'Array',
+  'Int8Array',
+  'Uint8Array',
+  'Uint8ClampedArray',
+  'Int16Array',
+  'Uint16Array',
+  'Int32Array',
+  'Uint32Array',
+  'Float32Array',
+  'Float64Array',
+  'BigInt64Array',
+  'BigUint64Array',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'ArrayBuffer',
+  'SharedArrayBuffer',
+  'DataView',
+  'Promise',
+  'Generator',
+  'GeneratorFunction',
+  'AsyncFunction',
+  'Proxy',
+  'FinalizationRegistry',
+  'WeakRef',
+  'Iterator',
+  'AsyncIterator',
+  'Buffer',
+  'EventEmitter',
+  'URL',
+  'URLSearchParams',
+  'TextEncoder',
+  'TextDecoder',
+  'ReadableStream',
+  'WritableStream',
+  'TransformStream',
+  'AbortController',
+  'AbortSignal',
+  'Headers',
+  'Request',
+  'Response',
+  'FormData',
+  'Blob',
+  'File',
+  'MessageChannel',
+  'MessagePort',
+  'BroadcastChannel',
+  'Crypto',
+  'SubtleCrypto',
+  'Performance',
+  'Console',
+  'Process',
+  'Window',
+  'Document',
+  'Node',
+  'Element',
+  'HTMLElement',
+  'SVGElement',
+  'HTMLInputElement',
+  'HTMLButtonElement',
+  'HTMLFormElement',
+  'HTMLAnchorElement',
+  'HTMLCanvasElement',
+  'HTMLMediaElement',
+  'HTMLVideoElement',
+  'HTMLAudioElement',
+  'HTMLIFrameElement',
+  'HTMLDialogElement',
+  'ShadowRoot',
+  'Range',
+  'Selection',
+  'Event',
+  'CustomEvent',
+  'EventTarget',
+  'MouseEvent',
+  'KeyboardEvent',
+  'FocusEvent',
+  'InputEvent',
+  'ClipboardEvent',
+  'Storage',
+  'Location',
+  'History',
+  'Navigator',
+  'Screen',
+  'XMLHttpRequest',
+  'WebSocket',
+  'Worker',
+  'FileReader',
+  'IntersectionObserver',
+  'ResizeObserver',
+  'MutationObserver',
+  'PerformanceObserver',
+  'DOMParser',
+  'AudioContext',
+  'CanvasRenderingContext2D',
+  'MediaQueryList',
+  'Intl',
+]);
+
+function emptyCleanupCapabilities(): CleanupCapabilities {
+  return {
+    cleanAllEnv: false,
+    cleanEnvKeys: new Set(),
+    cleanAllGlobals: false,
+    cleanGlobalPaths: new Set(),
+    cleanChdir: false,
+    cleanPrototypeOwners: new Set(),
+    cleanPrototypeKeys: new Set(),
+  };
+}
+
+function cloneCleanupCapabilities(caps: CleanupCapabilities): CleanupCapabilities {
+  return {
+    cleanAllEnv: caps.cleanAllEnv,
+    cleanEnvKeys: new Set(caps.cleanEnvKeys),
+    cleanAllGlobals: caps.cleanAllGlobals,
+    cleanGlobalPaths: new Set(caps.cleanGlobalPaths),
+    cleanChdir: caps.cleanChdir,
+    cleanPrototypeOwners: new Set(caps.cleanPrototypeOwners),
+    cleanPrototypeKeys: new Set(caps.cleanPrototypeKeys),
+  };
+}
+
+function emptySnapshotRegistry(): SnapshotRegistry {
+  return {
+    envWhole: new Set(),
+    envKeys: new Map(),
+    cwd: new Set(),
+    globals: new Map(),
+    prototypes: new Map(),
+  };
+}
+
+function cloneSnapshotRegistry(snapshots: SnapshotRegistry): SnapshotRegistry {
+  return {
+    envWhole: new Set(snapshots.envWhole),
+    envKeys: new Map(snapshots.envKeys),
+    cwd: new Set(snapshots.cwd),
+    globals: new Map(snapshots.globals),
+    prototypes: new Map(snapshots.prototypes),
+  };
+}
+
+function globalEnvHookKindOf(call: ts.CallExpression): 'setup' | 'cleanup' | null {
+  const callee = unwrapParens(call.expression);
+  let hookName: string | null = null;
+  if (ts.isIdentifier(callee)) {
+    hookName = callee.text;
+  } else if (
+    ts.isPropertyAccessExpression(callee) &&
+    ts.isIdentifier(callee.expression) &&
+    (callee.expression.text === 'test' || callee.expression.text === 'it')
+  ) {
+    hookName = callee.name.text;
+  }
+  if (hookName === null) return null;
+  if (ENV_SETUP_HOOKS.has(hookName)) return 'setup';
+  if (ENV_CLEANUP_HOOKS.has(hookName)) return 'cleanup';
+  return null;
+}
+
+function staticMemberKey(prop: ts.PropertyName | ts.Expression | undefined): string | null {
+  if (!prop) return null;
+  if (ts.isIdentifier(prop) || ts.isPrivateIdentifier(prop)) return prop.text;
+  if (ts.isStringLiteralLike(prop) || ts.isNumericLiteral(prop)) return prop.text;
+  return null;
+}
+
+function isProcessRoot(expr: ts.Expression, shadowed: ReadonlySet<string>): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (ts.isIdentifier(unwrapped)) {
+    return unwrapped.text === 'process' && !shadowed.has('process');
+  }
+  if (ts.isPropertyAccessExpression(unwrapped) && unwrapped.name.text === 'process') {
+    const host = unwrapTypeAndParens(unwrapped.expression);
+    return ts.isIdentifier(host) && GLOBAL_ENV_HOSTS.has(host.text) && !shadowed.has(host.text);
+  }
+  if (
+    ts.isElementAccessExpression(unwrapped) &&
+    unwrapped.argumentExpression &&
+    ts.isStringLiteralLike(unwrapped.argumentExpression) &&
+    unwrapped.argumentExpression.text === 'process'
+  ) {
+    const host = unwrapTypeAndParens(unwrapped.expression);
+    return ts.isIdentifier(host) && GLOBAL_ENV_HOSTS.has(host.text) && !shadowed.has(host.text);
+  }
+  return false;
+}
+
+function isProcessEnvExpr(expr: ts.Expression, shadowed: ReadonlySet<string>): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (ts.isPropertyAccessExpression(unwrapped) && unwrapped.name.text === 'env') {
+    return isProcessRoot(unwrapped.expression, shadowed);
+  }
+  if (
+    ts.isElementAccessExpression(unwrapped) &&
+    unwrapped.argumentExpression &&
+    ts.isStringLiteralLike(unwrapped.argumentExpression) &&
+    unwrapped.argumentExpression.text === 'env'
+  ) {
+    return isProcessRoot(unwrapped.expression, shadowed);
+  }
+  return false;
+}
+
+function isProcessCwdCall(expr: ts.Expression, shadowed: ReadonlySet<string>): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (!ts.isCallExpression(unwrapped)) return false;
+  const callee = unwrapTypeAndParens(unwrapped.expression);
+  return (
+    ts.isPropertyAccessExpression(callee) &&
+    callee.name.text === 'cwd' &&
+    isProcessRoot(callee.expression, shadowed)
+  );
+}
+
+function resolveBuiltinPrototypeOwner(expr: ts.Expression, shadowed: ReadonlySet<string>): string | null {
+  const unwrapped = unwrapTypeAndParens(expr);
+  let baseExpr: ts.Expression | null = null;
+  if (ts.isPropertyAccessExpression(unwrapped) && unwrapped.name.text === 'prototype') {
+    baseExpr = unwrapped.expression;
+  } else if (
+    ts.isElementAccessExpression(unwrapped) &&
+    unwrapped.argumentExpression &&
+    ts.isStringLiteralLike(unwrapped.argumentExpression) &&
+    unwrapped.argumentExpression.text === 'prototype'
+  ) {
+    baseExpr = unwrapped.expression;
+  }
+  if (!baseExpr) return null;
+
+  const owner = unwrapTypeAndParens(baseExpr);
+  if (ts.isIdentifier(owner)) {
+    return BUILTIN_PROTOTYPE_OWNERS.has(owner.text) && !shadowed.has(owner.text)
+      ? owner.text
+      : null;
+  }
+  if (ts.isPropertyAccessExpression(owner)) {
+    const parent = unwrapTypeAndParens(owner.expression);
+    if (ts.isIdentifier(parent) && !shadowed.has(parent.text)) {
+      if (GLOBAL_ENV_HOSTS.has(parent.text) && BUILTIN_PROTOTYPE_OWNERS.has(owner.name.text)) {
+        return owner.name.text;
+      }
+      if (BUILTIN_PROTOTYPE_OWNERS.has(parent.text)) {
+        return `${parent.text}.${owner.name.text}`;
+      }
+    }
+  }
+  return null;
+}
+
+interface AccessChainStep {
+  readonly node: ts.Expression;
+  readonly key: string | null;
+}
+
+function parseAccessChain(
+  expr: ts.Expression,
+): { readonly root: ts.Expression; readonly steps: readonly AccessChainStep[] } | null {
+  const steps: AccessChainStep[] = [];
+  let current = unwrapTypeAndParens(expr);
+
+  while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
+    if (ts.isPropertyAccessExpression(current)) {
+      steps.push({ node: current, key: current.name.text });
+      current = unwrapTypeAndParens(current.expression);
+    } else {
+      const arg = current.argumentExpression ? unwrapTypeAndParens(current.argumentExpression) : undefined;
+      const key =
+        arg && (ts.isStringLiteralLike(arg) || ts.isNumericLiteral(arg)) ? arg.text : null;
+      steps.push({ node: current, key });
+      current = unwrapTypeAndParens(current.expression);
+    }
+  }
+
+  if (steps.length === 0) return null;
+  steps.reverse();
+  return { root: current, steps };
+}
+
+function classifyMutationTarget(
+  expr: ts.Expression,
+  shadowed: ReadonlySet<string>,
+): GlobalMutationTarget | null {
+  if (isProcessEnvExpr(expr, shadowed)) {
+    return { kind: 'env', targetKey: null, rootGroup: null, label: 'process.env' };
+  }
+
+  const prototypeOwnerDirect = resolveBuiltinPrototypeOwner(expr, shadowed);
+  if (prototypeOwnerDirect !== null) {
+    return {
+      kind: 'prototype',
+      targetKey: null,
+      rootGroup: prototypeOwnerDirect,
+      label: `${prototypeOwnerDirect}.prototype`,
+    };
+  }
+
+  const chain = parseAccessChain(expr);
+  if (!chain) return null;
+
+  for (let i = 0; i < chain.steps.length - 1; i += 1) {
+    const step = chain.steps[i];
+    if (!step) continue;
+
+    if (isProcessEnvExpr(step.node, shadowed)) {
+      const nextStep = chain.steps[i + 1];
+      if (nextStep && nextStep.key !== null) {
+        return {
+          kind: 'env',
+          targetKey: nextStep.key,
+          rootGroup: null,
+          label: `process.env.${nextStep.key}`,
+        };
+      }
+      return { kind: 'env', targetKey: null, rootGroup: null, label: 'process.env[...]' };
+    }
+
+    const owner = resolveBuiltinPrototypeOwner(step.node, shadowed);
+    if (owner !== null) {
+      const nextStep = chain.steps[i + 1];
+      if (nextStep && nextStep.key !== null) {
+        return {
+          kind: 'prototype',
+          targetKey: `${owner}.${nextStep.key}`,
+          rootGroup: owner,
+          label: `${owner}.prototype.${nextStep.key}`,
+        };
+      }
+      return {
+        kind: 'prototype',
+        targetKey: null,
+        rootGroup: owner,
+        label: `${owner}.prototype[...]`,
+      };
+    }
+  }
+
+  if (ts.isIdentifier(chain.root) && GLOBAL_ENV_HOSTS.has(chain.root.text) && !shadowed.has(chain.root.text)) {
+    const staticSegments: string[] = [];
+    for (const step of chain.steps) {
+      if (step.key === null) break;
+      staticSegments.push(step.key);
+    }
+    const allStatic = staticSegments.length === chain.steps.length;
+    const formattedTail = chain.steps
+      .map((s) => (s.key !== null ? `.${s.key}` : '[...]'))
+      .join('');
+    return {
+      kind: 'global',
+      targetKey: allStatic ? staticSegments.join('.') : null,
+      rootGroup: staticSegments[0] ?? null,
+      label: `${chain.root.text}${formattedTail}`,
+    };
+  }
+
+  return null;
+}
+
+function classifyBaseContainerTarget(
+  expr: ts.Expression | undefined,
+  shadowed: ReadonlySet<string>,
+): GlobalMutationTarget | null {
+  if (!expr) return null;
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (
+    ts.isIdentifier(unwrapped) &&
+    GLOBAL_ENV_HOSTS.has(unwrapped.text) &&
+    !shadowed.has(unwrapped.text)
+  ) {
+    return { kind: 'global', targetKey: null, rootGroup: null, label: unwrapped.text };
+  }
+  return classifyMutationTarget(unwrapped, shadowed);
+}
+
+function buildPropertyTarget(
+  base: GlobalMutationTarget,
+  propName: string,
+): GlobalMutationTarget {
+  if (base.kind === 'env') {
+    return {
+      kind: 'env',
+      targetKey: propName,
+      rootGroup: null,
+      label: `process.env.${propName}`,
+    };
+  }
+  if (base.kind === 'prototype') {
+    return {
+      kind: 'prototype',
+      targetKey: base.rootGroup ? `${base.rootGroup}.${propName}` : null,
+      rootGroup: base.rootGroup,
+      label: `${base.label}.${propName}`,
+    };
+  }
+  const nextPath = base.targetKey ? `${base.targetKey}.${propName}` : propName;
+  return {
+    kind: 'global',
+    targetKey: nextPath,
+    rootGroup: base.rootGroup ?? propName,
+    label: `${base.label}.${propName}`,
+  };
+}
+
+function extractStaticObjectKeys(obj: ts.ObjectLiteralExpression): string[] | null {
+  const keys: string[] = [];
+  for (const prop of obj.properties) {
+    if (ts.isSpreadAssignment(prop)) return null;
+    if (
+      ts.isPropertyAssignment(prop) ||
+      ts.isMethodDeclaration(prop) ||
+      ts.isGetAccessorDeclaration(prop) ||
+      ts.isSetAccessorDeclaration(prop)
+    ) {
+      if (ts.isComputedPropertyName(prop.name)) {
+        const inner = unwrapTypeAndParens(prop.name.expression);
+        if (!ts.isStringLiteralLike(inner) && !ts.isNumericLiteral(inner)) return null;
+        keys.push(inner.text);
+      } else {
+        const key = staticMemberKey(prop.name);
+        if (key === null) return null;
+        keys.push(key);
+      }
+    } else if (ts.isShorthandPropertyAssignment(prop)) {
+      keys.push(prop.name.text);
+    } else {
+      return null;
+    }
+  }
+  return keys;
+}
+
+function extractCallTargets(
+  call: ts.CallExpression,
+  shadowed: ReadonlySet<string>,
+): GlobalMutationTarget[] {
+  const callee = unwrapTypeAndParens(call.expression);
+  if (!ts.isPropertyAccessExpression(callee)) return [];
+
+  const method = callee.name.text;
+  if (method === 'chdir' && isProcessRoot(callee.expression, shadowed)) {
+    return [{ kind: 'chdir', targetKey: 'cwd', rootGroup: 'process', label: 'process.chdir(...)' }];
+  }
+
+  const receiver = unwrapTypeAndParens(callee.expression);
+  if (!ts.isIdentifier(receiver) || shadowed.has(receiver.text)) return [];
+
+  if (receiver.text === 'Object') {
+    if (method === 'assign') {
+      const base = classifyBaseContainerTarget(call.arguments[0], shadowed);
+      if (!base) return [];
+      const sources = call.arguments.slice(1);
+      if (sources.length > 0 && sources.every((s) => ts.isObjectLiteralExpression(unwrapTypeAndParens(s)))) {
+        const keys: string[] = [];
+        let allStatic = true;
+        for (const source of sources) {
+          const obj = unwrapTypeAndParens(source);
+          if (!ts.isObjectLiteralExpression(obj)) {
+            allStatic = false;
+            break;
+          }
+          const extracted = extractStaticObjectKeys(obj);
+          if (!extracted) {
+            allStatic = false;
+            break;
+          }
+          keys.push(...extracted);
+        }
+        if (allStatic && keys.length > 0) {
+          return keys.map((k) => buildPropertyTarget(base, k));
+        }
+      }
+      return [base];
+    }
+
+    if (method === 'defineProperty') {
+      const base = classifyBaseContainerTarget(call.arguments[0], shadowed);
+      if (!base) return [];
+      const propArg = call.arguments[1] ? unwrapTypeAndParens(call.arguments[1]) : undefined;
+      if (propArg && ts.isStringLiteralLike(propArg)) {
+        return [buildPropertyTarget(base, propArg.text)];
+      }
+      return [base];
+    }
+
+    if (method === 'defineProperties') {
+      const base = classifyBaseContainerTarget(call.arguments[0], shadowed);
+      if (!base) return [];
+      const propsArg = call.arguments[1] ? unwrapTypeAndParens(call.arguments[1]) : undefined;
+      if (propsArg && ts.isObjectLiteralExpression(propsArg)) {
+        const keys = extractStaticObjectKeys(propsArg);
+        if (keys && keys.length > 0) {
+          return keys.map((k) => buildPropertyTarget(base, k));
+        }
+      }
+      return [base];
+    }
+
+    if (method === 'setPrototypeOf') {
+      const base = classifyBaseContainerTarget(call.arguments[0], shadowed);
+      return base ? [base] : [];
+    }
+  }
+
+  if (
+    receiver.text === 'Reflect' &&
+    (method === 'set' || method === 'deleteProperty' || method === 'defineProperty')
+  ) {
+    const base = classifyBaseContainerTarget(call.arguments[0], shadowed);
+    if (!base) return [];
+    const propArg = call.arguments[1] ? unwrapTypeAndParens(call.arguments[1]) : undefined;
+    if (propArg && ts.isStringLiteralLike(propArg)) {
+      return [buildPropertyTarget(base, propArg.text)];
+    }
+    return [base];
+  }
+
+  return [];
+}
+
+function isSpreadCloneOfEnv(expr: ts.Expression, shadowed: ReadonlySet<string>): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (!ts.isObjectLiteralExpression(unwrapped) || unwrapped.properties.length === 0) return false;
+  return unwrapped.properties.every(
+    (prop) => ts.isSpreadAssignment(prop) && isProcessEnvExpr(prop.expression, shadowed),
+  );
+}
+
+function isObjectAssignCloneOfEnv(expr: ts.Expression, shadowed: ReadonlySet<string>): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (!ts.isCallExpression(unwrapped)) return false;
+  const callee = unwrapTypeAndParens(unwrapped.expression);
+  if (
+    !ts.isPropertyAccessExpression(callee) ||
+    callee.name.text !== 'assign' ||
+    !ts.isIdentifier(callee.expression) ||
+    callee.expression.text !== 'Object' ||
+    unwrapped.arguments.length !== 2
+  ) {
+    return false;
+  }
+  const first = unwrapped.arguments[0] ? unwrapTypeAndParens(unwrapped.arguments[0]) : undefined;
+  const second = unwrapped.arguments[1];
+  return (
+    Boolean(first && ts.isObjectLiteralExpression(first) && first.properties.length === 0) &&
+    Boolean(second && isProcessEnvExpr(second, shadowed))
+  );
+}
+
+function isStructuredCloneOfEnv(expr: ts.Expression, shadowed: ReadonlySet<string>): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (!ts.isCallExpression(unwrapped) || unwrapped.arguments.length !== 1) return false;
+  const callee = unwrapTypeAndParens(unwrapped.expression);
+  const arg = unwrapped.arguments[0];
+  return (
+    ts.isIdentifier(callee) &&
+    callee.text === 'structuredClone' &&
+    Boolean(arg && isProcessEnvExpr(arg, shadowed))
+  );
+}
+
+function isOwnPropertyDescriptorCall(
+  expr: ts.Expression,
+  shadowed: ReadonlySet<string>,
+): GlobalMutationTarget | null {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (!ts.isCallExpression(unwrapped) || unwrapped.arguments.length < 2) return null;
+  const callee = unwrapTypeAndParens(unwrapped.expression);
+  if (
+    !ts.isPropertyAccessExpression(callee) ||
+    callee.name.text !== 'getOwnPropertyDescriptor' ||
+    !ts.isIdentifier(callee.expression) ||
+    callee.expression.text !== 'Object'
+  ) {
+    return null;
+  }
+  const base = classifyBaseContainerTarget(unwrapped.arguments[0], shadowed);
+  if (!base) return null;
+  const propArg = unwrapped.arguments[1] ? unwrapTypeAndParens(unwrapped.arguments[1]) : undefined;
+  if (propArg && ts.isStringLiteralLike(propArg)) {
+    return buildPropertyTarget(base, propArg.text);
+  }
+  return base;
+}
+
+function recordSnapshotForIdentifier(
+  varName: string,
+  initExpr: ts.Expression,
+  snapshots: SnapshotRegistry,
+  shadowed: ReadonlySet<string>,
+): void {
+  const init = unwrapTypeAndParens(initExpr);
+
+  if (
+    isProcessEnvExpr(init, shadowed) ||
+    isSpreadCloneOfEnv(init, shadowed) ||
+    isObjectAssignCloneOfEnv(init, shadowed) ||
+    isStructuredCloneOfEnv(init, shadowed)
+  ) {
+    snapshots.envWhole.add(varName);
+    return;
+  }
+
+  if (isProcessCwdCall(init, shadowed)) {
+    snapshots.cwd.add(varName);
+    return;
+  }
+
+  const descriptorTarget = isOwnPropertyDescriptorCall(init, shadowed);
+  if (descriptorTarget) {
+    if (descriptorTarget.kind === 'env' && descriptorTarget.targetKey !== null) {
+      snapshots.envKeys.set(varName, descriptorTarget.targetKey);
+    } else if (descriptorTarget.kind === 'global' && descriptorTarget.targetKey !== null) {
+      snapshots.globals.set(varName, descriptorTarget.targetKey);
+    } else if (descriptorTarget.kind === 'prototype' && descriptorTarget.rootGroup !== null) {
+      const prop = descriptorTarget.targetKey
+        ? descriptorTarget.targetKey.slice(descriptorTarget.rootGroup.length + 1)
+        : null;
+      snapshots.prototypes.set(varName, { owner: descriptorTarget.rootGroup, prop });
+    }
+    return;
+  }
+
+  if (ts.isObjectLiteralExpression(init) && init.properties.length === 1) {
+    const onlyProp = init.properties[0];
+    if (onlyProp && ts.isSpreadAssignment(onlyProp)) {
+      const spreadOwner = resolveBuiltinPrototypeOwner(onlyProp.expression, shadowed);
+      if (spreadOwner !== null) {
+        snapshots.prototypes.set(varName, { owner: spreadOwner, prop: null });
+        return;
+      }
+    }
+  }
+
+  const target = classifyMutationTarget(init, shadowed);
+  if (!target) return;
+
+  if (target.kind === 'env' && target.targetKey !== null) {
+    snapshots.envKeys.set(varName, target.targetKey);
+  } else if (target.kind === 'global' && target.targetKey !== null) {
+    snapshots.globals.set(varName, target.targetKey);
+  } else if (target.kind === 'prototype' && target.rootGroup !== null) {
+    const prop = target.targetKey ? target.targetKey.slice(target.rootGroup.length + 1) : null;
+    snapshots.prototypes.set(varName, { owner: target.rootGroup, prop });
+  }
+}
+
+function recordSnapshotsFromBinding(
+  binding: ts.BindingName,
+  initExpr: ts.Expression,
+  snapshots: SnapshotRegistry,
+  shadowed: ReadonlySet<string>,
+): void {
+  if (ts.isIdentifier(binding)) {
+    recordSnapshotForIdentifier(binding.text, initExpr, snapshots, shadowed);
+    return;
+  }
+
+  if (!ts.isObjectBindingPattern(binding)) return;
+  const init = unwrapTypeAndParens(initExpr);
+
+  if (isProcessEnvExpr(init, shadowed)) {
+    for (const element of binding.elements) {
+      if (!ts.isBindingElement(element) || !ts.isIdentifier(element.name)) continue;
+      const sourceKey = element.propertyName
+        ? staticMemberKey(element.propertyName)
+        : element.name.text;
+      if (sourceKey !== null) {
+        snapshots.envKeys.set(element.name.text, sourceKey);
+      }
+    }
+    return;
+  }
+
+  if (ts.isIdentifier(init) && GLOBAL_ENV_HOSTS.has(init.text) && !shadowed.has(init.text)) {
+    for (const element of binding.elements) {
+      if (!ts.isBindingElement(element) || !ts.isIdentifier(element.name)) continue;
+      const sourceKey = element.propertyName
+        ? staticMemberKey(element.propertyName)
+        : element.name.text;
+      if (sourceKey !== null) {
+        snapshots.globals.set(element.name.text, sourceKey);
+      }
+    }
+  }
+}
+
+function collectSnapshotsInNode(
+  root: ts.Node,
+  snapshots: SnapshotRegistry,
+  shadowed: ReadonlySet<string>,
+  descendIntoTestsAndCleanups: boolean,
+): void {
+  function visit(node: ts.Node, activeShadows: ReadonlySet<string>): void {
+    if (node !== root && ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+      if (!descendIntoTestsAndCleanups) {
+        const hookKind = globalEnvHookKindOf(node);
+        if (hookKind === 'cleanup' || isSuiteCall(node) || isTestCall(node)) {
+          return;
+        }
+      }
+    }
+
+    const localShadows = collectChildScopeShadows(node, false);
+    const nextShadows =
+      localShadows.size > 0 ? new Set([...activeShadows, ...localShadows]) : activeShadows;
+
+    if (ts.isVariableDeclaration(node) && node.initializer) {
+      recordSnapshotsFromBinding(node.name, node.initializer, snapshots, nextShadows);
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const lhs = unwrapParens(node.left);
+      if (ts.isIdentifier(lhs)) {
+        recordSnapshotForIdentifier(lhs.text, node.right, snapshots, nextShadows);
+      }
+    }
+
+    node.forEachChild((child) => visit(child, nextShadows));
+  }
+
+  visit(root, shadowed);
+}
+
+function isSpreadOfWholeEnvSnapshot(expr: ts.Expression, snapshots: SnapshotRegistry): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (!ts.isObjectLiteralExpression(unwrapped) || unwrapped.properties.length === 0) return false;
+  return unwrapped.properties.every((prop) => {
+    if (!ts.isSpreadAssignment(prop)) return false;
+    const spreadExpr = unwrapTypeAndParens(prop.expression);
+    return ts.isIdentifier(spreadExpr) && snapshots.envWhole.has(spreadExpr.text);
+  });
+}
+
+function isSnapshotRestorationCall(
+  call: ts.CallExpression,
+  snapshots: SnapshotRegistry,
+  shadowed: ReadonlySet<string>,
+): boolean {
+  const callee = unwrapTypeAndParens(call.expression);
+  if (!ts.isPropertyAccessExpression(callee)) return false;
+  const method = callee.name.text;
+
+  if (method === 'chdir' && isProcessRoot(callee.expression, shadowed)) {
+    const arg = call.arguments[0] ? unwrapTypeAndParens(call.arguments[0]) : undefined;
+    return Boolean(arg && ts.isIdentifier(arg) && snapshots.cwd.has(arg.text));
+  }
+
+  const receiver = unwrapTypeAndParens(callee.expression);
+  if (!ts.isIdentifier(receiver) || shadowed.has(receiver.text)) return false;
+
+  if (receiver.text === 'Object' && method === 'assign') {
+    const target = call.arguments[0];
+    const source = call.arguments[1] ? unwrapTypeAndParens(call.arguments[1]) : undefined;
+    if (
+      target &&
+      source &&
+      call.arguments.length === 2 &&
+      ts.isIdentifier(source) &&
+      isProcessEnvExpr(target, shadowed) &&
+      snapshots.envWhole.has(source.text)
+    ) {
+      return true;
+    }
+    const protoOwner = target ? resolveBuiltinPrototypeOwner(target, shadowed) : null;
+    if (protoOwner !== null && source && ts.isIdentifier(source)) {
+      const saved = snapshots.prototypes.get(source.text);
+      return Boolean(saved && saved.owner === protoOwner);
+    }
+  }
+
+  if (
+    (receiver.text === 'Object' || receiver.text === 'Reflect') &&
+    method === 'defineProperty' &&
+    call.arguments.length >= 3
+  ) {
+    const base = classifyBaseContainerTarget(call.arguments[0], shadowed);
+    const propArg = call.arguments[1] ? unwrapTypeAndParens(call.arguments[1]) : undefined;
+    const descArg = call.arguments[2] ? unwrapTypeAndParens(call.arguments[2]) : undefined;
+    if (base && propArg && ts.isStringLiteralLike(propArg) && descArg && ts.isIdentifier(descArg)) {
+      const target = buildPropertyTarget(base, propArg.text);
+      return isSavedVarMatchingTarget(descArg.text, target, snapshots);
+    }
+  }
+
+  return false;
+}
+
+function isSavedVarMatchingTarget(
+  varName: string,
+  target: GlobalMutationTarget,
+  snapshots: SnapshotRegistry,
+): boolean {
+  if (target.kind === 'env') {
+    if (target.targetKey === null) return snapshots.envWhole.has(varName);
+    return snapshots.envKeys.get(varName) === target.targetKey;
+  }
+  if (target.kind === 'global' && target.targetKey !== null) {
+    return snapshots.globals.get(varName) === target.targetKey;
+  }
+  if (target.kind === 'prototype' && target.rootGroup !== null) {
+    const saved = snapshots.prototypes.get(varName);
+    if (!saved || saved.owner !== target.rootGroup) return false;
+    if (target.targetKey === null) return saved.prop === null;
+    return saved.prop === target.targetKey.slice(target.rootGroup.length + 1);
+  }
+  return false;
+}
+
+function isSnapshotRestorationAssignment(
+  node: ts.BinaryExpression,
+  snapshots: SnapshotRegistry,
+  shadowed: ReadonlySet<string>,
+): boolean {
+  if (node.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
+  const target = classifyMutationTarget(node.left, shadowed);
+  if (!target) return false;
+
+  const rhs = unwrapTypeAndParens(node.right);
+  if (target.kind === 'env' && target.targetKey === null) {
+    return (
+      (ts.isIdentifier(rhs) && snapshots.envWhole.has(rhs.text)) ||
+      isSpreadOfWholeEnvSnapshot(rhs, snapshots)
+    );
+  }
+
+  if (ts.isIdentifier(rhs)) {
+    return isSavedVarMatchingTarget(rhs.text, target, snapshots);
+  }
+  return false;
+}
+
+function recordCleanupTarget(target: GlobalMutationTarget, caps: CleanupCapabilities): void {
+  if (target.kind === 'env') {
+    if (target.targetKey !== null) {
+      caps.cleanEnvKeys.add(target.targetKey);
+    } else {
+      caps.cleanAllEnv = true;
+    }
+    return;
+  }
+  if (target.kind === 'global') {
+    if (target.targetKey !== null) {
+      caps.cleanGlobalPaths.add(target.targetKey);
+    } else if (target.rootGroup !== null) {
+      caps.cleanGlobalPaths.add(target.rootGroup);
+    } else {
+      caps.cleanAllGlobals = true;
+    }
+    return;
+  }
+  if (target.kind === 'chdir') {
+    caps.cleanChdir = true;
+    return;
+  }
+  if (target.targetKey !== null) {
+    caps.cleanPrototypeKeys.add(target.targetKey);
+  } else if (target.rootGroup !== null) {
+    caps.cleanPrototypeOwners.add(target.rootGroup);
+  }
+}
+
+function classifyFrameworkCleanupExpr(
+  expr: ts.Expression,
+  shadowed: ReadonlySet<string>,
+): 'env' | 'global' | null {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (!ts.isPropertyAccessExpression(unwrapped)) return null;
+  const receiver = unwrapTypeAndParens(unwrapped.expression);
+  if (!ts.isIdentifier(receiver) || shadowed.has(receiver.text)) return null;
+
+  const host = receiver.text;
+  const method = unwrapped.name.text;
+  if (host === 'vi' && method === 'unstubAllEnvs') return 'env';
+  if (host === 'vi' && method === 'unstubAllGlobals') return 'global';
+  if ((host === 'jest' || host === 'vi') && method === 'resetModules') return 'env';
+  return null;
+}
+
+function collectCleanups(
+  root: ts.Node,
+  localHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+  visitedHelpers: Set<string>,
+  shadowed: ReadonlySet<string>,
+  caps: CleanupCapabilities,
+): void {
+  function visit(node: ts.Node, activeShadows: ReadonlySet<string>): void {
+    const localShadows = collectChildScopeShadows(node, false);
+    const nextShadows =
+      localShadows.size > 0 ? new Set([...activeShadows, ...localShadows]) : activeShadows;
+
+    if (ts.isCallExpression(node)) {
+      const frameworkCleanup = classifyFrameworkCleanupExpr(node.expression, nextShadows);
+      if (frameworkCleanup === 'env') {
+        caps.cleanAllEnv = true;
+      } else if (frameworkCleanup === 'global') {
+        caps.cleanAllGlobals = true;
+      } else {
+        for (const target of extractCallTargets(node, nextShadows)) {
+          recordCleanupTarget(target, caps);
+        }
+
+        const callee = unwrapTypeAndParens(node.expression);
+        if (ts.isIdentifier(callee)) {
+          const helperFn = localHelpers.get(callee.text);
+          if (helperFn && !visitedHelpers.has(callee.text)) {
+            visitedHelpers.add(callee.text);
+            collectCleanups(helperFn, localHelpers, visitedHelpers, nextShadows, caps);
+          }
+        }
+      }
+    } else if (ts.isDeleteExpression(node)) {
+      const target = classifyMutationTarget(node.expression, nextShadows);
+      if (target) {
+        recordCleanupTarget(target, caps);
+      }
+    } else if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
+      const target = classifyMutationTarget(node.left, nextShadows);
+      if (target) {
+        recordCleanupTarget(target, caps);
+      }
+    }
+
+    node.forEachChild((child) => visit(child, nextShadows));
+  }
+
+  visit(root, shadowed);
+}
+
+function collectHookCleanups(
+  hookCall: ts.CallExpression,
+  localHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+  shadowed: ReadonlySet<string>,
+  caps: CleanupCapabilities,
+): void {
+  for (const arg of hookCall.arguments) {
+    const unwrapped = unwrapTypeAndParens(arg);
+    const frameworkCleanup = classifyFrameworkCleanupExpr(unwrapped, shadowed);
+    if (frameworkCleanup === 'env') {
+      caps.cleanAllEnv = true;
+      continue;
+    }
+    if (frameworkCleanup === 'global') {
+      caps.cleanAllGlobals = true;
+      continue;
+    }
+    if (ts.isArrowFunction(unwrapped) || ts.isFunctionExpression(unwrapped)) {
+      collectCleanups(unwrapped, localHelpers, new Set(), shadowed, caps);
+    } else if (ts.isIdentifier(unwrapped)) {
+      const helperFn = localHelpers.get(unwrapped.text);
+      if (helperFn) {
+        collectCleanups(helperFn, localHelpers, new Set([unwrapped.text]), shadowed, caps);
+      }
+    }
+  }
+}
+
+function isTargetCleaned(target: GlobalMutationTarget, caps: CleanupCapabilities): boolean {
+  if (target.kind === 'env') {
+    if (caps.cleanAllEnv) return true;
+    return target.targetKey !== null && caps.cleanEnvKeys.has(target.targetKey);
+  }
+  if (target.kind === 'global') {
+    if (caps.cleanAllGlobals) return true;
+    if (target.targetKey !== null) {
+      if (caps.cleanGlobalPaths.has(target.targetKey)) return true;
+      const parts = target.targetKey.split('.');
+      for (let i = 1; i < parts.length; i += 1) {
+        if (caps.cleanGlobalPaths.has(parts.slice(0, i).join('.'))) {
+          return true;
+        }
+      }
+    }
+    return target.rootGroup !== null && caps.cleanGlobalPaths.has(target.rootGroup);
+  }
+  if (target.kind === 'chdir') {
+    return caps.cleanChdir;
+  }
+  if (target.rootGroup !== null && caps.cleanPrototypeOwners.has(target.rootGroup)) {
+    return true;
+  }
+  return target.targetKey !== null && caps.cleanPrototypeKeys.has(target.targetKey);
+}
+
+function formatUncleanedMutationHint(target: GlobalMutationTarget): string {
+  if (target.kind === 'env') {
+    return `Restore the previous value in afterEach()/afterAll() or try..finally (e.g. delete ${target.label} or restore a saved snapshot), call vi.unstubAllEnvs() / jest.resetModules(), or use vi.stubEnv().`;
+  }
+  if (target.kind === 'global') {
+    return `Delete or restore ${target.label} in afterEach()/afterAll() or try..finally, call vi.unstubAllGlobals(), or use vi.stubGlobal() / vi.spyOn() with restoreAllMocks().`;
+  }
+  if (target.kind === 'chdir') {
+    return 'Save process.cwd() before calling process.chdir() and restore it in afterEach()/afterAll() or a try..finally block.';
+  }
+  return `Avoid monkey-patching ${target.label} directly; use vi.spyOn() / jest.spyOn() with restoreAllMocks(), or save and restore the original property in afterEach()/try..finally.`;
+}
+
+function collectModuleShadows(source: ts.SourceFile): Set<string> {
+  const shadows = new Set<string>();
+  for (const stmt of source.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        collectBindingNames(decl.name, shadows);
+      }
+    } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
+      shadows.add(stmt.name.text);
+    } else if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+      const specifier = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : '';
+      const isBuiltinProcessImport = specifier === 'process' || specifier === 'node:process';
+      if (stmt.importClause.name && !isBuiltinProcessImport) {
+        shadows.add(stmt.importClause.name.text);
+      }
+      const bindings = stmt.importClause.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings) && !isBuiltinProcessImport) {
+        shadows.add(bindings.name.text);
+      } else if (bindings && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) {
+          if (!(isBuiltinProcessImport && (el.propertyName?.text ?? el.name.text) === 'process')) {
+            shadows.add(el.name.text);
+          }
+        }
+      }
+    }
+  }
+  return shadows;
+}
+
+/**
+ * Flags direct mutations to `process.env.*`, `globalThis.*`/`global.*`/`window.*`,
+ * `process.chdir(...)`, or built-in `.prototype` monkey-patches inside `it`/`test` or
+ * `beforeEach`/`beforeAll`/`before` hooks when no cleanup or restoration protects
+ * that scope.
+ */
+export const uncleanedGlobalEnvMutation: Rule = (context) => {
+  const findings: Finding[] = [];
+  const reportedNodePositions = new Set<number>();
+
+  function inspectContainerBody(
+    containerNode: ts.Node,
+    containerKind: 'test' | 'hook',
+    containerLabel: string,
+    scopeCleanups: CleanupCapabilities,
+    localHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+    inheritedSnapshots: SnapshotRegistry,
+    inheritedShadows: ReadonlySet<string>,
+  ): void {
+    const baseShadows = new Set(inheritedShadows);
+    for (const name of collectChildScopeShadows(containerNode, false)) {
+      baseShadows.add(name);
+    }
+    const snapshots = cloneSnapshotRegistry(inheritedSnapshots);
+    collectSnapshotsInNode(containerNode, snapshots, baseShadows, true);
+    const bodyHelpers = ts.isBlock(containerNode)
+      ? collectLocalFunctions(containerNode.statements, localHelpers)
+      : localHelpers;
+
+    function emitFinding(
+      mutationNode: ts.Node,
+      targets: readonly GlobalMutationTarget[],
+      activeCleanups: CleanupCapabilities,
+    ): void {
+      const uncleaned = targets.filter((t) => !isTargetCleaned(t, activeCleanups));
+      if (uncleaned.length === 0) return;
+
+      const [primary] = uncleaned;
+      if (!primary) return;
+      const startPos = mutationNode.getStart(context.source);
+      if (reportedNodePositions.has(startPos)) return;
+      reportedNodePositions.add(startPos);
+
+      const targetDesc = uncleaned.map((t) => t.label).join(', ');
+      const subject =
+        containerKind === 'test' ? `Test "${containerLabel}"` : `Hook "${containerLabel}"`;
+
+      findings.push(
+        finding(
+          context,
+          mutationNode,
+          'uncleaned-global-env-mutation',
+          'P2',
+          `${subject} mutates ${targetDesc} without cleanup or restoration, risking cross-test state pollution.`,
+          formatUncleanedMutationHint(primary),
+        ),
+      );
+    }
+
+    function isReflectDeleteCall(node: ts.CallExpression): boolean {
+      const callee = unwrapTypeAndParens(node.expression);
+      return (
+        ts.isPropertyAccessExpression(callee) &&
+        callee.name.text === 'deleteProperty' &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === 'Reflect'
+      );
+    }
+
+    function visit(
+      node: ts.Node,
+      activeCleanups: CleanupCapabilities,
+      activeShadows: ReadonlySet<string>,
+      visitedHelpers: ReadonlySet<string>,
+      catchDeleteSuppress: CleanupCapabilities | null,
+      rootNode: ts.Node,
+    ): void {
+      if (node !== rootNode && ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+        if (isTestCall(node) || isSuiteCall(node) || globalEnvHookKindOf(node) !== null) {
+          return;
+        }
+      }
+
+      if (node !== rootNode && ts.isFunctionDeclaration(node)) {
+        return;
+      }
+
+      if (
+        node !== rootNode &&
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) &&
+        bodyHelpers.get(node.name.text) === node.initializer
+      ) {
+        return;
+      }
+
+      let nextShadows = activeShadows;
+      if (node !== rootNode) {
+        const localShadows = collectChildScopeShadows(node, false);
+        if (localShadows.size > 0) {
+          nextShadows = new Set([...activeShadows, ...localShadows]);
+        }
+      }
+
+      if (ts.isTryStatement(node)) {
+        let tryCleanups = activeCleanups;
+        if (node.finallyBlock) {
+          tryCleanups = cloneCleanupCapabilities(activeCleanups);
+          collectCleanups(node.finallyBlock, bodyHelpers, new Set(), nextShadows, tryCleanups);
+        }
+        visit(node.tryBlock, tryCleanups, nextShadows, visitedHelpers, catchDeleteSuppress, rootNode);
+        if (node.catchClause) {
+          const tryMutated = emptyCleanupCapabilities();
+          collectCleanups(node.tryBlock, bodyHelpers, new Set(), nextShadows, tryMutated);
+          visit(node.catchClause, tryCleanups, nextShadows, visitedHelpers, tryMutated, rootNode);
+        }
+        return;
+      }
+
+      if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
+        if (!isSnapshotRestorationAssignment(node, snapshots, nextShadows)) {
+          const target = classifyMutationTarget(node.left, nextShadows);
+          if (target) {
+            emitFinding(node, [target], activeCleanups);
+          }
+        }
+      } else if (isIncrementOrDecrement(node)) {
+        const target = classifyMutationTarget(node.operand, nextShadows);
+        if (target) {
+          emitFinding(node, [target], activeCleanups);
+        }
+      } else if (ts.isDeleteExpression(node)) {
+        const target = classifyMutationTarget(node.expression, nextShadows);
+        if (target && !(catchDeleteSuppress && isTargetCleaned(target, catchDeleteSuppress))) {
+          emitFinding(node, [target], activeCleanups);
+        }
+      } else if (ts.isCallExpression(node)) {
+        if (!isSnapshotRestorationCall(node, snapshots, nextShadows)) {
+          const targets = extractCallTargets(node, nextShadows);
+          if (
+            targets.length > 0 &&
+            !(
+              catchDeleteSuppress &&
+              isReflectDeleteCall(node) &&
+              targets.every((t) => isTargetCleaned(t, catchDeleteSuppress))
+            )
+          ) {
+            emitFinding(node, targets, activeCleanups);
+          }
+        }
+
+        const callee = unwrapTypeAndParens(node.expression);
+        if (ts.isIdentifier(callee)) {
+          const helperFn = bodyHelpers.get(callee.text);
+          if (helperFn && helperFn.body && !visitedHelpers.has(callee.text)) {
+            const nextVisited = new Set(visitedHelpers);
+            nextVisited.add(callee.text);
+            const helperShadows = new Set([
+              ...nextShadows,
+              ...collectChildScopeShadows(helperFn, false),
+              ...collectChildScopeShadows(helperFn.body, false),
+            ]);
+            visit(
+              helperFn.body,
+              activeCleanups,
+              helperShadows,
+              nextVisited,
+              catchDeleteSuppress,
+              helperFn.body,
+            );
+          }
+        }
+      }
+
+      node.forEachChild((child) =>
+        visit(child, activeCleanups, nextShadows, visitedHelpers, catchDeleteSuppress, rootNode),
+      );
+    }
+
+    visit(containerNode, scopeCleanups, baseShadows, new Set(), null, containerNode);
+  }
+
+  function inspectScope(
+    scopeRoot: ts.SourceFile | ts.Block,
+    inheritedCleanups: CleanupCapabilities,
+    inheritedHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+    inheritedSnapshots: SnapshotRegistry,
+    inheritedShadows: ReadonlySet<string>,
+  ): void {
+    const localHelpers = collectLocalFunctions(scopeRoot.statements, inheritedHelpers);
+    const scopeShadows = new Set(inheritedShadows);
+    if (ts.isSourceFile(scopeRoot)) {
+      for (const name of collectModuleShadows(scopeRoot)) {
+        scopeShadows.add(name);
+      }
+    } else {
+      for (const name of collectChildScopeShadows(scopeRoot, false)) {
+        scopeShadows.add(name);
+      }
+    }
+
+    const scopeSnapshots = cloneSnapshotRegistry(inheritedSnapshots);
+    collectSnapshotsInNode(scopeRoot, scopeSnapshots, scopeShadows, false);
+
+    const scopeCleanups = cloneCleanupCapabilities(inheritedCleanups);
+
+    function resolveHookCallbacks(
+      call: ts.CallExpression,
+    ): ts.FunctionLikeDeclaration[] {
+      const fns: ts.FunctionLikeDeclaration[] = [];
+      for (const arg of call.arguments) {
+        const unwrapped = unwrapTypeAndParens(arg);
+        if (ts.isArrowFunction(unwrapped) || ts.isFunctionExpression(unwrapped)) {
+          fns.push(unwrapped);
+        } else if (ts.isIdentifier(unwrapped)) {
+          const helperFn = localHelpers.get(unwrapped.text);
+          if (helperFn) fns.push(helperFn);
+        }
+      }
+      return fns;
+    }
+
+    function collectHooksAndSetupSnapshots(node: ts.Node): void {
+      if (node !== scopeRoot && ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+        const call: ts.CallExpression = node;
+        const hookKind = globalEnvHookKindOf(call);
+        if (hookKind === 'cleanup') {
+          collectHookCleanups(call, localHelpers, scopeShadows, scopeCleanups);
+          return;
+        }
+        if (hookKind === 'setup') {
+          for (const fn of resolveHookCallbacks(call)) {
+            collectSnapshotsInNode(fn, scopeSnapshots, scopeShadows, true);
+          }
+          return;
+        }
+        if (isSuiteCall(call) || isTestCall(call)) return;
+      }
+      if (node !== scopeRoot && isFunctionWithBody(node)) return;
+      node.forEachChild(collectHooksAndSetupSnapshots);
+    }
+
+    collectHooksAndSetupSnapshots(scopeRoot);
+
+    function visitScopeItems(node: ts.Node): void {
+      if (node !== scopeRoot && ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+        const call: ts.CallExpression = node;
+        const hookKind = globalEnvHookKindOf(call);
+        if (hookKind === 'cleanup') return;
+        if (hookKind === 'setup') {
+          const callee = unwrapParens(call.expression);
+          const hookLabel = ts.isIdentifier(callee)
+            ? callee.text
+            : ts.isPropertyAccessExpression(callee)
+              ? callee.name.text
+              : 'beforeEach';
+          for (const fn of resolveHookCallbacks(call)) {
+            if (!fn.body) continue;
+            const fnShadows = new Set([
+              ...scopeShadows,
+              ...collectChildScopeShadows(fn, false),
+            ]);
+            inspectContainerBody(
+              fn.body,
+              'hook',
+              hookLabel,
+              scopeCleanups,
+              localHelpers,
+              scopeSnapshots,
+              fnShadows,
+            );
+          }
+          return;
+        }
+
+        if (isSuiteCall(call)) {
+          const suiteFn = testCallbackOf(call);
+          if (suiteFn && ts.isBlock(suiteFn.body)) {
+            const suiteShadows = new Set([
+              ...scopeShadows,
+              ...collectChildScopeShadows(suiteFn, false),
+            ]);
+            inspectScope(
+              suiteFn.body,
+              scopeCleanups,
+              localHelpers,
+              scopeSnapshots,
+              suiteShadows,
+            );
+          }
+          return;
+        }
+
+        if (isTestCall(call)) {
+          const testFn = testCallbackOf(call);
+          if (testFn) {
+            const testShadows = new Set([
+              ...scopeShadows,
+              ...collectChildScopeShadows(testFn, false),
+            ]);
+            inspectContainerBody(
+              testFn.body,
+              'test',
+              titleOf(call),
+              scopeCleanups,
+              localHelpers,
+              scopeSnapshots,
+              testShadows,
+            );
+          }
+          return;
+        }
+      }
+
+      if (node !== scopeRoot && isFunctionWithBody(node)) return;
+      node.forEachChild(visitScopeItems);
+    }
+
+    visitScopeItems(scopeRoot);
+  }
+
+  inspectScope(
+    context.source,
+    emptyCleanupCapabilities(),
+    new Map(),
+    emptySnapshotRegistry(),
+    new Set(),
+  );
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
@@ -5103,6 +6513,7 @@ export const RULE_CATALOG: readonly RuleDescriptor[] = [
   { id: 'broad-error-assertion', severity: 'P2', rule: broadErrorAssertion },
   { id: 'unverified-loop-assertion', severity: 'P2', rule: unverifiedLoopAssertion },
   { id: 'spy-not-restored', severity: 'P2', rule: spyNotRestored },
+  { id: 'uncleaned-global-env-mutation', severity: 'P2', rule: uncleanedGlobalEnvMutation },
 ];
 
 export function getRuleById(id: string): Rule | undefined {

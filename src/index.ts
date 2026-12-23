@@ -75,6 +75,7 @@ export {
   swallowedAssertionError,
   tautology,
   unawaitedTestingLibraryAsync,
+  uncleanedGlobalEnvMutation,
   uninvokedMatcher,
   unreturnedPromiseAssertion,
   unverifiedLoopAssertion,
