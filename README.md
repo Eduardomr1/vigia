@@ -41,7 +41,7 @@ Real output from `node dist/cli.js ejemplo` against the fixture in this repo —
 
 ## What it detects
 
-Twenty-nine AST-powered checks (plus cross-file orphan negative assertion analysis), all built on the same idea: a test that can't fail is worse than no test, because it occupies the place of one that would.
+Thirty AST-powered checks (plus cross-file orphan negative assertion analysis), all built on the same idea: a test that can't fail is worse than no test, because it occupies the place of one that would.
 
 | Rule | Severity | Example |
 |---|---|---|
@@ -72,11 +72,12 @@ Twenty-nine AST-powered checks (plus cross-file orphan negative assertion analys
 | **Non-deterministic test input** | P2 | `expect(Date.now()).toBe(...)` or `expect(Math.random()).toBeLessThan(1)` without fake timers or randomness mocking |
 | **Mutable clock without fake timers** | P2 | `expect(performance.now()).toBeLessThan(100)` or `if (Date.now() > deadline)` inside tests without `useFakeTimers()` / `setSystemTime()` |
 | **Shared mutable test state** | P2 | Module- or `describe`-scoped `let` mutated across multiple `it`/`test` bodies without `beforeEach`/`afterEach` reset |
+| **Uncleaned global / env mutation** | P2 | Direct `process.env.*`, `globalThis.*`/`global.*`/`window.*`, `process.chdir(...)`, or built-in `.prototype` mutations inside tests or setup hooks without `afterEach`/`afterAll`/`after`, `vi.unstubAllEnvs()`, `jest.resetModules()`, `try..finally` rollback, or snapshot restoration |
 | **Redundant boolean assertion** | P2 | `expect(a === b).toBe(true)` — hides diffs; should be `expect(a).toBe(b)` |
 | **Skipped test** | P3 | `it.skip` / `xit` left behind past its reason for existing |
 | **Orphan negative assertion** | P1 / P2 | `queryByTestId('x')` expected to be null/absent, but `"x"` never appears anywhere in the source — the assertion can't fail because the thing it denies doesn't exist |
 
-The first twenty-nine run on any Jest or Vitest test file, with native support for Cypress (`.should()`, `.and()`), Chai (`assert.*`), Playwright's async locator matchers (`toBeVisible`, `toHaveText`, etc.), and user-configured custom assertion helpers (`assertionHelpers` / `--assertion-helper`). Every AST rule is registered in `RULE_CATALOG` and can be resolved programmatically via `getRuleById(id)`. The orphan negative check needs `--src` pointed at your source root, and also reads Maestro YAML flows for the same defect in E2E specs.
+The first thirty run on any Jest or Vitest test file, with native support for Cypress (`.should()`, `.and()`), Chai (`assert.*`), Playwright's async locator matchers (`toBeVisible`, `toHaveText`, etc.), and user-configured custom assertion helpers (`assertionHelpers` / `--assertion-helper`). Every AST rule is registered in `RULE_CATALOG` and can be resolved programmatically via `getRuleById(id)`. The orphan negative check needs `--src` pointed at your source root, and also reads Maestro YAML flows for the same defect in E2E specs.
 
 ### Inline Suppressions
 
@@ -139,14 +140,14 @@ flowchart LR
         OrphanCollector["Identifier Collector<br/>collectKnownIds(sourceRoot)"]
     end
 
-    subgraph Rule_Engine["3. Semantic Rule Engine (rules.ts · 29 AST Rules)"]
+    subgraph Rule_Engine["3. Semantic Rule Engine (rules.ts · 30 AST Rules)"]
         direction TB
         Catalog["RULE_CATALOG & getRuleById()<br/>analyzeSource() Runner"]
         
         G1["Assertion Integrity (P1/P2)<br/>no-assertion · expect-without-matcher<br/>uninvoked-matcher · tautology<br/>identical-expression · vacuous-assertion<br/>reference-equality-on-literal · redundant-boolean"]
         G2["Async & Timer Safety (P1)<br/>missing-await · unawaited-testing-library-async<br/>floating-timer-assertion · unreturned-promise-assertion<br/>async-callback-in-sync-iterator<br/>async-test-with-done-callback"]
         G3["Error & Control-Flow Guards (P1/P2)<br/>assertion-in-catch · swallowed-assertion-error<br/>broad-error-assertion · early-return-before-assertion<br/>conditional-assertion · unverified-loop-assertion"]
-        G4["Suite & Flaky-Test Hygiene (P1/P2/P3)<br/>focused-test · skipped-test · duplicate-test-title<br/>mock-without-assertion · weak-mock-call-assertion · spy-not-restored<br/>non-deterministic-test-input · mutable-clock-without-fake-timers<br/>shared-mutable-test-state"]
+        G4["Suite & Flaky-Test Hygiene (P1/P2/P3)<br/>focused-test · skipped-test · duplicate-test-title<br/>mock-without-assertion · weak-mock-call-assertion · spy-not-restored<br/>non-deterministic-test-input · mutable-clock-without-fake-timers<br/>shared-mutable-test-state · uncleaned-global-env-mutation"]
         G5["Cross-File Check (orphan.ts · P1/P2)<br/>orphan-negative-assertion"]
         
         Catalog --- G1 & G2
@@ -325,10 +326,10 @@ Written in TypeScript. Vigía never executes your tests — it only reads them, 
 
 ## Vigía tests itself
 
-The tool that polices assertions isn't exempt from them: **470 tests across 8 suites**, every rule covered by both a positive and a negative fixture, and a dedicated `self-check` CI job that runs Vigía against its own `src/` on every push.
+The tool that polices assertions isn't exempt from them: **481 tests across 8 suites**, every rule covered by both a positive and a negative fixture, and a dedicated `self-check` CI job that runs Vigía against its own `src/` on every push.
 
 ```bash
-npm test              # 470 tests
+npm test              # 481 tests
 node dist/cli.js src  # Vigía, on Vigía
 ```
 
