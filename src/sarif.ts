@@ -89,6 +89,7 @@ export const RULE_DESCRIPTIONS: Record<string, string> = {
   'unverified-loop-assertion': 'All assertions in the test run exclusively inside a loop without a non-empty collection guard or assertion plan.',
   'spy-not-restored': 'Spy created via jest.spyOn() or vi.spyOn() is never restored with .mockRestore() or restoreAllMocks(), risking cross-test state pollution.',
   'uncleaned-global-env-mutation': 'Test or setup hook mutates process.env, globals (globalThis/global/window), process.chdir(), or a built-in prototype without cleanup or restoration, risking cross-test pollution.',
+  'negated-to-throw-with-argument': 'Negated .not.toThrow(arg)/.not.toThrowError(arg) assertion with an argument silently passes when any other unexpected error is thrown.',
   'unjustified-suppression': 'Inline suppression comment is missing required justification reason.',
   'unused-suppression': 'Inline suppression comment does not match any active finding on the target line.',
 };

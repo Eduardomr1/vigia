@@ -6477,6 +6477,76 @@ export const uncleanedGlobalEnvMutation: Rule = (context) => {
   return findings;
 };
 
+const NEGATED_THROW_MODIFIERS = new Set(['not', 'rejects', 'resolves']);
+
+interface ParsedNegatedThrowWithArg {
+  readonly method: string;
+  readonly label: string;
+}
+
+function parseNegatedToThrowWithArgument(
+  node: ts.CallExpression,
+): ParsedNegatedThrowWithArg | null {
+  const callee = unwrapTypeAndParens(node.expression);
+  if (!ts.isPropertyAccessExpression(callee)) return null;
+
+  const method = callee.name.text;
+  if (!THROW_MATCHERS.has(method) || node.arguments.length === 0) return null;
+
+  let current: ts.Expression = unwrapTypeAndParens(callee.expression);
+  const chainModifiers: string[] = [];
+  let notCount = 0;
+
+  while (ts.isPropertyAccessExpression(current)) {
+    const modifier = current.name.text;
+    if (!NEGATED_THROW_MODIFIERS.has(modifier)) return null;
+    chainModifiers.push(modifier);
+    if (modifier === 'not') notCount += 1;
+    current = unwrapTypeAndParens(current.expression);
+  }
+
+  if (notCount % 2 === 0) return null;
+  if (!ts.isCallExpression(current) || calleeName(current.expression) !== 'expect') {
+    return null;
+  }
+
+  chainModifiers.reverse();
+  const label = `expect(...).${chainModifiers.join('.')}.${method}(...)`;
+  return { method, label };
+}
+
+/**
+ * Flags negated throw assertions called with an argument such as
+ * `expect(fn).not.toThrow(CustomError)`, `expect(fn).not.toThrowError('msg')`,
+ * `expect(p).rejects.not.toThrow(/foo/)`, or `expect(p).not.rejects.toThrow(...)`.
+ *
+ * In Jest and Vitest, `.not.toThrow(arg)` silently passes if the code throws
+ * any *other* unexpected error (such as `TypeError` or `ReferenceError`).
+ */
+export const negatedToThrowWithArgument: Rule = (context) => {
+  const findings: Finding[] = [];
+
+  walk(context.source, (node) => {
+    if (!ts.isCallExpression(node)) return;
+
+    const parsed = parseNegatedToThrowWithArgument(node);
+    if (!parsed) return;
+
+    findings.push(
+      finding(
+        context,
+        node,
+        'negated-to-throw-with-argument',
+        'P1',
+        `Negated throw assertion ${parsed.label} with an argument silently passes when any other unexpected error is thrown.`,
+        `Call .not.${parsed.method}() with zero arguments to assert that no error is thrown, or drop .not to assert a specific expected error.`,
+      ),
+    );
+  });
+
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
@@ -6514,6 +6584,7 @@ export const RULE_CATALOG: readonly RuleDescriptor[] = [
   { id: 'unverified-loop-assertion', severity: 'P2', rule: unverifiedLoopAssertion },
   { id: 'spy-not-restored', severity: 'P2', rule: spyNotRestored },
   { id: 'uncleaned-global-env-mutation', severity: 'P2', rule: uncleanedGlobalEnvMutation },
+  { id: 'negated-to-throw-with-argument', severity: 'P1', rule: negatedToThrowWithArgument },
 ];
 
 export function getRuleById(id: string): Rule | undefined {
