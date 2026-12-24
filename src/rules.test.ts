@@ -1,4 +1,7 @@
-import { uncleanedGlobalEnvMutation as exportedUncleanedGlobalEnvMutation } from './index';
+import {
+  hardcodedSleepInTest as exportedHardcodedSleepInTest,
+  uncleanedGlobalEnvMutation as exportedUncleanedGlobalEnvMutation,
+} from './index';
 import { analyzeSource } from './analyze';
 import {
   RULE_CATALOG,
@@ -13,10 +16,12 @@ import {
   floatingTimerAssertion,
   focusedTest,
   getRuleById,
+  hardcodedSleepInTest,
   identicalExpression,
   missingAwait,
   mockWithoutAssertion,
   mutableClockWithoutFakeTimers,
+  negatedToThrowWithArgument,
   noAssertion,
   nonDeterministicTestInput,
   redundantBooleanAssertion,
@@ -4886,13 +4891,77 @@ describe('uncleanedGlobalEnvMutation', () => {
   });
 });
 
+describe('hardcodedSleepInTest', () => {
+  it('flags new Promise((resolve) => setTimeout(resolve, N)) with positive delay', () => {
+    const result = findings(
+      `
+        it('waits for background sync', async () => {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          expect(synced).toBe(true);
+        });
+      `,
+      [hardcodedSleepInTest],
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0]?.rule).toBe('hardcoded-sleep-in-test');
+    expect(result[0]?.severity).toBe('P2');
+    expect(result[0]?.message).toContain('500ms');
+  });
+
+  it('flags sleep(N), delay(N), wait(N), page.waitForTimeout(N), cy.wait(N), and timers.setTimeout(N)', () => {
+    const result = findings(
+      `
+        it('uses hardcoded sleeps', async () => {
+          await sleep(1000);
+          await delay(2 * 500);
+          await wait(250);
+          await page.waitForTimeout(300);
+          cy.wait(400);
+          await timers.setTimeout(150);
+          expect(ready).toBe(true);
+        });
+      `,
+      [hardcodedSleepInTest],
+    );
+    expect(result).toHaveLength(6);
+    expect(result.every((f) => f.rule === 'hardcoded-sleep-in-test')).toBe(true);
+  });
+
+  it('ignores 0ms macrotask flushes, cy.wait("@alias"), wait(() => ...), and files with fake timers', () => {
+    const flushResult = findings(
+      `
+        it('flushes microtasks and waits on network alias', async () => {
+          await new Promise((r) => setTimeout(r, 0));
+          cy.wait('@getUsers');
+          await wait(() => expect(loaded).toBe(true));
+          expect(loaded).toBe(true);
+        });
+      `,
+      [hardcodedSleepInTest],
+    );
+    expect(flushResult).toHaveLength(0);
+
+    const fakeTimerResult = findings(
+      `
+        jest.useFakeTimers();
+        it('uses fake timers cleanly', async () => {
+          await sleep(500);
+          expect(ready).toBe(true);
+        });
+      `,
+      [hardcodedSleepInTest],
+    );
+    expect(fakeTimerResult).toHaveLength(0);
+  });
+});
+
 describe('RULE_CATALOG & getRuleById', () => {
-  it('registers all 30 AST rules with unique IDs aligned with rules array', () => {
-    expect(RULE_CATALOG).toHaveLength(30);
-    expect(rules).toHaveLength(30);
+  it('registers all 32 AST rules with unique IDs aligned with rules array', () => {
+    expect(RULE_CATALOG).toHaveLength(32);
+    expect(rules).toHaveLength(32);
 
     const ids = RULE_CATALOG.map((entry) => entry.id);
-    expect(new Set(ids).size).toBe(30);
+    expect(new Set(ids).size).toBe(32);
     expect(RULE_CATALOG.map((entry) => entry.rule)).toEqual(rules);
   });
 
@@ -4911,6 +4980,9 @@ describe('RULE_CATALOG & getRuleById', () => {
     expect(getRuleById('spy-not-restored')).toBe(spyNotRestored);
     expect(getRuleById('uncleaned-global-env-mutation')).toBe(uncleanedGlobalEnvMutation);
     expect(exportedUncleanedGlobalEnvMutation).toBe(uncleanedGlobalEnvMutation);
+    expect(getRuleById('negated-to-throw-with-argument')).toBe(negatedToThrowWithArgument);
+    expect(getRuleById('hardcoded-sleep-in-test')).toBe(hardcodedSleepInTest);
+    expect(exportedHardcodedSleepInTest).toBe(hardcodedSleepInTest);
     expect(getRuleById('no-assertion')).toBe(noAssertion);
     expect(getRuleById('non-existent-rule')).toBeUndefined();
   });
