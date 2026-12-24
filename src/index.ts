@@ -80,6 +80,7 @@ export {
   floatingTimerAssertion,
   focusedTest,
   getRuleById,
+  hardcodedSleepInTest,
   identicalExpression,
   missingAwait,
   mockWithoutAssertion,

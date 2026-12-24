@@ -6547,6 +6547,177 @@ export const negatedToThrowWithArgument: Rule = (context) => {
   return findings;
 };
 
+const SLEEP_HELPER_NAMES = new Set(['sleep', 'delay', 'wait']);
+
+function extractPositiveNumberLiteral(expr: ts.Expression | undefined): number | null {
+  if (!expr) return null;
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (ts.isNumericLiteral(unwrapped)) {
+    const val = Number(unwrapped.text);
+    return Number.isFinite(val) && val > 0 ? val : null;
+  }
+  if (
+    ts.isBinaryExpression(unwrapped) &&
+    unwrapped.operatorToken.kind === ts.SyntaxKind.AsteriskToken
+  ) {
+    const left = extractPositiveNumberLiteral(unwrapped.left);
+    const right = extractPositiveNumberLiteral(unwrapped.right);
+    if (left !== null && right !== null) {
+      return left * right;
+    }
+  }
+  return null;
+}
+
+function fileEnablesFakeTimers(source: ts.SourceFile): boolean {
+  let found = false;
+  walk(source, (node) => {
+    if (found) return;
+    if (!ts.isCallExpression(node)) return;
+    const callee = unwrapTypeAndParens(node.expression);
+    if (ts.isIdentifier(callee) && callee.text === 'useFakeTimers') {
+      found = true;
+      return;
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+      const method = callee.name.text;
+      if (method === 'useFakeTimers') {
+        found = true;
+        return;
+      }
+      if (
+        method === 'clock' &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === 'cy'
+      ) {
+        found = true;
+      }
+    }
+  });
+  return found;
+}
+
+function detectPromiseTimeoutSleep(node: ts.NewExpression): number | null {
+  const callee = unwrapTypeAndParens(node.expression);
+  if (!ts.isIdentifier(callee) || callee.text !== 'Promise') return null;
+  const executor = node.arguments?.[0];
+  if (!executor) return null;
+  const unwrappedExec = unwrapTypeAndParens(executor);
+  if (!ts.isArrowFunction(unwrappedExec) && !ts.isFunctionExpression(unwrappedExec)) return null;
+
+  let delayMs: number | null = null;
+  walk(unwrappedExec.body, (inner) => {
+    if (delayMs !== null) return;
+    if (!ts.isCallExpression(inner)) return;
+    const innerCallee = unwrapTypeAndParens(inner.expression);
+    const isSetTimeout =
+      (ts.isIdentifier(innerCallee) && innerCallee.text === 'setTimeout') ||
+      (ts.isPropertyAccessExpression(innerCallee) && innerCallee.name.text === 'setTimeout');
+    if (!isSetTimeout) return;
+    delayMs = extractPositiveNumberLiteral(inner.arguments[1]);
+  });
+
+  return delayMs;
+}
+
+/**
+ * Flags hardcoded wall-clock sleeps inside test bodies (`new Promise(r => setTimeout(r, 500))`,
+ * `sleep(500)`, `delay(500)`, `wait(500)`, `page.waitForTimeout(500)`, `cy.wait(500)`,
+ * or `timers.setTimeout(500)`) when fake timers are not enabled.
+ *
+ * Hardcoded sleeps slow down CI and introduce race-condition flakiness; zero-ms
+ * macrotask flushes (`setTimeout(r, 0)`) are intentionally ignored.
+ */
+export const hardcodedSleepInTest: Rule = (context) => {
+  if (fileEnablesFakeTimers(context.source)) {
+    return [];
+  }
+
+  const findings: Finding[] = [];
+
+  walk(context.source, (node) => {
+    if (!isTestCall(node) || isCurriedCallPrefix(node)) return;
+    const body = bodyOf(node);
+    if (!body) return;
+
+    function visitBody(inner: ts.Node): void {
+      if (inner !== body && isTestCall(inner)) return;
+
+      if (ts.isNewExpression(inner)) {
+        const delayMs = detectPromiseTimeoutSleep(inner);
+        if (delayMs !== null) {
+          findings.push(
+            finding(
+              context,
+              inner,
+              'hardcoded-sleep-in-test',
+              'P2',
+              `Hardcoded sleep of ${delayMs}ms via new Promise(setTimeout) makes the test slow and flaky under CI load.`,
+              'Replace fixed wall-clock sleeps with deterministic polling (waitFor, expect.poll), explicit events, or fake timers (jest.useFakeTimers() / vi.useFakeTimers()).',
+            ),
+          );
+          return;
+        }
+      }
+
+      if (ts.isCallExpression(inner)) {
+        const callee = unwrapTypeAndParens(inner.expression);
+        if (ts.isIdentifier(callee) && SLEEP_HELPER_NAMES.has(callee.text)) {
+          const delayMs = extractPositiveNumberLiteral(inner.arguments[0]);
+          if (delayMs !== null) {
+            findings.push(
+              finding(
+                context,
+                inner,
+                'hardcoded-sleep-in-test',
+                'P2',
+                `Hardcoded sleep of ${delayMs}ms via ${callee.text}(${delayMs}) introduces timing flakiness and slows the test suite.`,
+                'Await a deterministic state change (waitFor, locator assertions, resolved promise) or enable fake timers instead of sleeping.',
+              ),
+            );
+            return;
+          }
+        }
+
+        if (ts.isPropertyAccessExpression(callee)) {
+          const method = callee.name.text;
+          const receiver = unwrapTypeAndParens(callee.expression);
+          const isPlaywrightTimeout = method === 'waitForTimeout';
+          const isCypressNumericWait =
+            method === 'wait' && ts.isIdentifier(receiver) && receiver.text === 'cy';
+          const isTimersPromisesSleep =
+            method === 'setTimeout' &&
+            ts.isIdentifier(receiver) &&
+            (receiver.text === 'timers' || receiver.text === 'timersPromises');
+
+          if (isPlaywrightTimeout || isCypressNumericWait || isTimersPromisesSleep) {
+            const delayMs = extractPositiveNumberLiteral(inner.arguments[0]);
+            if (delayMs !== null) {
+              findings.push(
+                finding(
+                  context,
+                  inner,
+                  'hardcoded-sleep-in-test',
+                  'P2',
+                  `Hardcoded sleep of ${delayMs}ms via ${callee.getText(context.source)}(${delayMs}) causes flaky timing assumptions in CI.`,
+                  'Wait on an explicit condition, network alias, or web-first assertion instead of a fixed millisecond timeout.',
+                ),
+              );
+              return;
+            }
+          }
+        }
+      }
+
+      inner.forEachChild(visitBody);
+    }
+
+    visitBody(body);
+  });
+
+  return findings;
+};
+
 export interface RuleDescriptor {
   readonly id: string;
   readonly severity: Severity;
@@ -6585,6 +6756,7 @@ export const RULE_CATALOG: readonly RuleDescriptor[] = [
   { id: 'spy-not-restored', severity: 'P2', rule: spyNotRestored },
   { id: 'uncleaned-global-env-mutation', severity: 'P2', rule: uncleanedGlobalEnvMutation },
   { id: 'negated-to-throw-with-argument', severity: 'P1', rule: negatedToThrowWithArgument },
+  { id: 'hardcoded-sleep-in-test', severity: 'P2', rule: hardcodedSleepInTest },
 ];
 
 export function getRuleById(id: string): Rule | undefined {
