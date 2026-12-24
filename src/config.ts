@@ -20,6 +20,7 @@ export interface VigiaConfig {
   readonly sourceRoot?: string;
   readonly failOn?: Severity;
   readonly maxFindings?: number;
+  readonly minScore?: number;
   readonly quiet?: boolean;
   readonly baseline?: string;
 }
@@ -156,6 +157,19 @@ export function validateConfig(raw: unknown, origin = 'config'): VigiaConfig {
     maxFindings = raw.maxFindings;
   }
 
+  let minScore: number | undefined;
+  if (raw.minScore !== undefined) {
+    if (
+      typeof raw.minScore !== 'number' ||
+      !Number.isFinite(raw.minScore) ||
+      raw.minScore < 0 ||
+      raw.minScore > 100
+    ) {
+      throw new VigiaConfigError(`"minScore" in ${origin} must be a number between 0 and 100.`);
+    }
+    minScore = raw.minScore;
+  }
+
   let quiet: boolean | undefined;
   if (raw.quiet !== undefined) {
     if (typeof raw.quiet !== 'boolean') {
@@ -179,6 +193,7 @@ export function validateConfig(raw: unknown, origin = 'config'): VigiaConfig {
     ...(sourceRoot !== undefined ? { sourceRoot } : {}),
     ...(failOn !== undefined ? { failOn } : {}),
     ...(maxFindings !== undefined ? { maxFindings } : {}),
+    ...(minScore !== undefined ? { minScore } : {}),
     ...(quiet !== undefined ? { quiet } : {}),
     ...(baseline !== undefined ? { baseline } : {}),
   };

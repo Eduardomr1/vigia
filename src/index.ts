@@ -50,7 +50,7 @@ export type {
   JunitOptions,
   RuleCatalogEntrySummary,
 } from './report';
-export { parseArgs, resolveFailOn, runCli, shouldFail } from './cli';
+export { parseArgs, resolveFailOn, resolveMinScore, runCli, shouldFail } from './cli';
 export type { Args, CliRunResult, FailOnSeverity } from './cli';
 export { renderSarif, validateSarifCompliance } from './sarif';
 export {

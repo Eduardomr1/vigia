@@ -8,10 +8,12 @@
  *   vigia --format markdown    emits the comment ready to post on PR
  *   vigia --format json        emits structured JSON findings report
  *   vigia --format github      emits GitHub Actions workflow annotations
+ *   vigia --format junit       emits JUnit XML report for CI test reporters
  *   vigia --format sarif       emits OASIS SARIF v2.1.0 for GitHub Code Scanning
  *   vigia -o results.sarif     redirects output to a file
  *   vigia --fail-on p2         fails on P1 or P2 findings (default: p1)
  *   vigia --max-findings N     fails if total findings exceed N (even when below fail-on)
+ *   vigia --min-score N        fails if SuiteHealthScore drops below N (0-100)
  *   vigia --quiet              P1-only gate: suppresses P2/P3 findings and exits 1 only on P1
  *   vigia --list-rules         lists all registered AST rules (text, markdown, or json)
  *   vigia --config <file>      loads explicit .vigiarc.json / vigia.config.json
@@ -35,12 +37,14 @@ import {
   countBySeverity,
   formatGithubAnnotations,
   renderJson,
+  renderJunitXml,
   renderReport,
   renderRuleCatalog,
   renderTerminalReport,
 } from './report';
 import { RULE_CATALOG } from './rules';
 import { renderSarif } from './sarif';
+import { computeSuiteHealthScore } from './score';
 import type { AnalysisResult, Finding } from './types';
 
 export type FailOnSeverity = 'P1' | 'P2' | 'P3';
@@ -53,6 +57,7 @@ export interface Args {
   readonly output?: string;
   readonly failOn?: FailOnSeverity;
   readonly maxFindings?: number;
+  readonly minScore?: number;
   readonly listRules: boolean;
   readonly quiet: boolean;
   readonly configPath?: string;
@@ -83,6 +88,15 @@ export function resolveMaxFindings(raw?: string): number | undefined {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) return undefined;
   return Number(trimmed);
+}
+
+export function resolveMinScore(raw?: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) return undefined;
+  return parsed;
 }
 
 export function shouldFail(
@@ -123,6 +137,7 @@ export function parseArgs(argv: readonly string[]): Args {
   let output: string | undefined;
   let failOn: FailOnSeverity | undefined;
   let maxFindings: number | undefined;
+  let minScore: number | undefined;
   let listRules = false;
   let quiet = false;
   let configPath: string | undefined;
@@ -340,6 +355,22 @@ export function parseArgs(argv: readonly string[]): Args {
       continue;
     }
 
+    if (arg === '--min-score') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        minScore = resolveMinScore(next);
+        i += 1;
+      }
+      collectingFiles = false;
+      continue;
+    }
+
+    if (arg.startsWith('--min-score=')) {
+      minScore = resolveMinScore(arg.slice('--min-score='.length));
+      collectingFiles = false;
+      continue;
+    }
+
     if (arg === '--output' || arg === '-o') {
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith('-')) {
@@ -406,6 +437,7 @@ export function parseArgs(argv: readonly string[]): Args {
     ...(output ? { output } : {}),
     ...(failOn ? { failOn } : {}),
     ...(maxFindings !== undefined ? { maxFindings } : {}),
+    ...(minScore !== undefined ? { minScore } : {}),
     ...(configPath ? { configPath } : {}),
     ...(baselinePath ? { baselinePath } : {}),
   };
@@ -461,6 +493,7 @@ export function runCli(
     output,
     failOn,
     maxFindings,
+    minScore,
     listRules,
     quiet,
     configPath,
@@ -501,6 +534,7 @@ export function runCli(
   const effectiveQuiet = quiet || (cfg.quiet ?? false);
   const effectiveFailOn = effectiveQuiet ? 'P1' : (failOn ?? cfg.failOn ?? 'P1');
   const effectiveMaxFindings = maxFindings ?? cfg.maxFindings;
+  const effectiveMinScore = minScore ?? cfg.minScore;
   const baseDir = loadedConfig.configPath ? path.dirname(loadedConfig.configPath) : root;
 
   const policy = resolveRulePolicy(cfg, { disableRules, enableRules, onlyRules });
@@ -576,6 +610,8 @@ export function runCli(
   } else if (normalizedFormat === 'github') {
     const annotations = formatGithubAnnotations(result);
     outputText = annotations.length > 0 ? `${annotations}\n` : '';
+  } else if (normalizedFormat === 'junit') {
+    outputText = `${renderJunitXml(result)}\n`;
   } else {
     const sources = readFindingSources(result.findings);
     outputText = renderTerminalReport(result, sources);
@@ -583,7 +619,10 @@ export function runCli(
 
   emitCliOutput(outputText, output, writeStdout);
 
-  const exitCode = shouldFail(result.findings, effectiveFailOn, effectiveMaxFindings) ? 1 : 0;
+  const healthFailed =
+    effectiveMinScore !== undefined && computeSuiteHealthScore(result).score < effectiveMinScore;
+  const exitCode =
+    shouldFail(result.findings, effectiveFailOn, effectiveMaxFindings) || healthFailed ? 1 : 0;
   return {
     exitCode,
     outputText,
