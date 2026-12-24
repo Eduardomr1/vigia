@@ -243,4 +243,13 @@ describe('resolveRulePolicy & applySeverityOverrides', () => {
     expect(updated[1]?.severity).toBe('P1');
     expect(original[0]?.severity).toBe('P2');
   });
+
+  it('validates minScore range 0..100 in validateConfig', () => {
+    expect(validateConfig({ minScore: 85 }).minScore).toBe(85);
+    expect(validateConfig({ minScore: 0 }).minScore).toBe(0);
+    expect(validateConfig({ minScore: 100 }).minScore).toBe(100);
+    expect(() => validateConfig({ minScore: -1 })).toThrow(VigiaConfigError);
+    expect(() => validateConfig({ minScore: 101 })).toThrow(VigiaConfigError);
+    expect(() => validateConfig({ minScore: '90' })).toThrow(VigiaConfigError);
+  });
 });

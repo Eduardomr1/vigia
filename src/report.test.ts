@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseArgs, resolveFailOn, runCli, shouldFail } from './cli';
+import { parseArgs, resolveFailOn, resolveMinScore, runCli, shouldFail } from './cli';
 import {
   countBySeverity,
   formatGithubAnnotations,
   renderCodeframeSnippet,
   renderExecutiveTable,
   renderJson,
+  renderJunitXml,
   renderReport,
   renderRuleCatalog,
   renderTerminalReport,
@@ -529,5 +530,93 @@ describe('baseline summary rendering', () => {
       suppressedCount: 2,
       resolvedCount: 1,
     });
+  });
+});
+
+describe('renderJunitXml', () => {
+  it('emits passing JUnit XML with health score properties when there are no findings', () => {
+    const xml = renderJunitXml({ filesAnalyzed: 3, findings: [] });
+    expect(xml).toContain('<?xml version="1.0" encoding="UTF-8"?>');
+    expect(xml).toContain('<testsuites name="vigia" tests="1" failures="0" errors="0">');
+    expect(xml).toContain('<property name="vigia.filesAnalyzed" value="3"/>');
+    expect(xml).toContain('<property name="vigia.healthScore" value="100"/>');
+    expect(xml).toContain('<property name="vigia.healthGrade" value="A"/>');
+    expect(xml).toContain('All 3 analyzed test file(s) passed Vigia checks');
+  });
+
+  it('groups findings by file and escapes XML special characters', () => {
+    const xml = renderJunitXml(
+      {
+        filesAnalyzed: 2,
+        findings: [
+          finding({
+            file: 'src\\auth.test.ts',
+            rule: 'no-assertion',
+            severity: 'P1',
+            line: 7,
+            column: 4,
+            message: 'Test "<login>" & \'logout\' has no assertion',
+            hint: 'Use expect(a < b).toBe(true)',
+          }),
+        ],
+      },
+      { suiteName: 'vigia-ci' },
+    );
+
+    expect(xml).toContain('<testsuites name="vigia-ci" tests="1" failures="1" errors="0">');
+    expect(xml).toContain('<testsuite name="src/auth.test.ts" tests="1" failures="1" errors="0">');
+    expect(xml).toContain(
+      'message="Test &quot;&lt;login&gt;&quot; &amp; &apos;logout&apos; has no assertion"',
+    );
+    expect(xml).toContain('Hint: Use expect(a &lt; b).toBe(true)');
+  });
+});
+
+describe('CLI --format junit and --min-score gate', () => {
+  it('parses --min-score and validates bounds in resolveMinScore', () => {
+    expect(resolveMinScore('85')).toBe(85);
+    expect(resolveMinScore('92.5')).toBe(92.5);
+    expect(resolveMinScore('0')).toBe(0);
+    expect(resolveMinScore('100')).toBe(100);
+    expect(resolveMinScore('-5')).toBeUndefined();
+    expect(resolveMinScore('101')).toBeUndefined();
+    expect(resolveMinScore('abc')).toBeUndefined();
+    expect(parseArgs(['--min-score', '90']).minScore).toBe(90);
+    expect(parseArgs(['--min-score=82.5']).minScore).toBe(82.5);
+  });
+
+  it('emits JUnit XML via --format junit and enforces --min-score exit codes', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vigia-junit-cli-'));
+    try {
+      const testFile = path.join(tmpDir, 'sample.test.ts');
+      fs.writeFileSync(
+        testFile,
+        `
+          describe('sample', () => {
+            it.skip('skipped case 1', () => { expect(result).toBe(1); });
+            it.skip('skipped case 2', () => { expect(result).toBe(2); });
+          });
+        `,
+        'utf8',
+      );
+
+      // P3 findings do not trigger default --fail-on P1, but drop score to 98 -> fails --min-score 99
+      const junitRes = runCli(
+        ['--files', testFile, '--format', 'junit', '--min-score', '99'],
+        { writeStdout: false },
+      );
+      expect(junitRes.exitCode).toBe(1);
+      expect(junitRes.outputText).toContain('<testsuites name="vigia"');
+      expect(junitRes.outputText).toContain('skipped-test');
+
+      // Same file passes when --min-score is 90
+      const passRes = runCli(
+        ['--files', testFile, '--format', 'junit', '--min-score', '90'],
+        { writeStdout: false },
+      );
+      expect(passRes.exitCode).toBe(0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
