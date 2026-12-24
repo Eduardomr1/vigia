@@ -8,6 +8,7 @@
 
 import { RULE_CATALOG, type RuleDescriptor } from './rules';
 import { RULE_DESCRIPTIONS } from './sarif';
+import { computeSuiteHealthScore } from './score';
 import type { AnalysisResult, BaselineSummary, Finding, Severity } from './types';
 
 const SEVERITY_ORDER: Record<Severity, number> = { P1: 0, P2: 1, P3: 2 };
@@ -306,6 +307,69 @@ export function renderJson(result: AnalysisResult): string {
     })),
   };
   return JSON.stringify(payload, null, 2);
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export interface JunitOptions {
+  readonly suiteName?: string;
+}
+
+/**
+ * Formats findings as a JUnit XML report (`<testsuites>`) compatible with
+ * Jenkins, GitLab CI, CircleCI, Azure DevOps, and GitHub test reporters.
+ */
+export function renderJunitXml(result: AnalysisResult, options: JunitOptions = {}): string {
+  const suiteName = options.suiteName?.trim() || 'vigia';
+  const health = computeSuiteHealthScore(result);
+  const groups = groupByFile(result.findings);
+  const totalFailures = result.findings.length;
+  const totalTests = Math.max(1, totalFailures);
+
+  const lines: string[] = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    `<testsuites name="${escapeXml(suiteName)}" tests="${totalTests}" failures="${totalFailures}" errors="0">`,
+  ];
+
+  if (groups.size === 0) {
+    lines.push(
+      `  <testsuite name="${escapeXml(suiteName)}" tests="1" failures="0" errors="0">`,
+      '    <properties>',
+      `      <property name="vigia.filesAnalyzed" value="${result.filesAnalyzed}"/>`,
+      `      <property name="vigia.healthScore" value="${health.score}"/>`,
+      `      <property name="vigia.healthGrade" value="${health.grade}"/>`,
+      '    </properties>',
+      `    <testcase classname="${escapeXml(suiteName)}" name="All ${result.filesAnalyzed} analyzed test file(s) passed Vigia checks"/>`,
+      '  </testsuite>',
+    );
+  } else {
+    for (const [file, group] of groups) {
+      const normalizedFile = file.replace(/\\/g, '/');
+      lines.push(
+        `  <testsuite name="${escapeXml(normalizedFile)}" tests="${group.length}" failures="${group.length}" errors="0">`,
+      );
+      for (const f of group) {
+        const caseName = `[${f.severity}] ${f.rule} (${normalizedFile}:${f.line}:${f.column})`;
+        const body = `${f.message}\nLocation: ${normalizedFile}:${f.line}:${f.column}\nHint: ${f.hint}`;
+        lines.push(
+          `    <testcase classname="${escapeXml(normalizedFile)}" name="${escapeXml(caseName)}">`,
+          `      <failure type="${escapeXml(`${f.severity}:${f.rule}`)}" message="${escapeXml(f.message)}">${escapeXml(body)}</failure>`,
+          '    </testcase>',
+        );
+      }
+      lines.push('  </testsuite>');
+    }
+  }
+
+  lines.push('</testsuites>');
+  return lines.join('\n');
 }
 
 export function countBySeverity(findings: readonly Finding[]): Record<Severity, number> {

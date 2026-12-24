@@ -39,11 +39,17 @@ export {
   renderCodeframeSnippet,
   renderExecutiveTable,
   renderJson,
+  renderJunitXml,
   renderReport,
   renderRuleCatalog,
   renderTerminalReport,
 } from './report';
-export type { CodeframeOptions, JsonReport, RuleCatalogEntrySummary } from './report';
+export type {
+  CodeframeOptions,
+  JsonReport,
+  JunitOptions,
+  RuleCatalogEntrySummary,
+} from './report';
 export { parseArgs, resolveFailOn, runCli, shouldFail } from './cli';
 export type { Args, CliRunResult, FailOnSeverity } from './cli';
 export { renderSarif, validateSarifCompliance } from './sarif';
@@ -78,6 +84,7 @@ export {
   missingAwait,
   mockWithoutAssertion,
   mutableClockWithoutFakeTimers,
+  negatedToThrowWithArgument,
   noAssertion,
   nonDeterministicTestInput,
   redundantBooleanAssertion,
