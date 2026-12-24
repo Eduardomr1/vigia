@@ -48,6 +48,20 @@ export { parseArgs, resolveFailOn, runCli, shouldFail } from './cli';
 export type { Args, CliRunResult, FailOnSeverity } from './cli';
 export { renderSarif, validateSarifCompliance } from './sarif';
 export {
+  DEFAULT_SCORE_WEIGHTS,
+  computeSuiteHealthScore,
+  formatHealthBadge,
+  gradeFromScore,
+} from './score';
+export type {
+  FileHealthScore,
+  HealthGrade,
+  ScoreOptions,
+  ScoreWeights,
+  SeverityCounts,
+  SuiteHealthScore,
+} from './score';
+export {
   RULE_CATALOG,
   assertionInCatch,
   asyncCallbackInSyncIterator,
