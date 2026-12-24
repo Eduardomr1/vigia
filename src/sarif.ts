@@ -90,7 +90,7 @@ export const RULE_DESCRIPTIONS: Record<string, string> = {
   'spy-not-restored': 'Spy created via jest.spyOn() or vi.spyOn() is never restored with .mockRestore() or restoreAllMocks(), risking cross-test state pollution.',
   'uncleaned-global-env-mutation': 'Test or setup hook mutates process.env, globals (globalThis/global/window), process.chdir(), or a built-in prototype without cleanup or restoration, risking cross-test pollution.',
   'negated-to-throw-with-argument': 'Negated .not.toThrow(arg)/.not.toThrowError(arg) assertion with an argument silently passes when any other unexpected error is thrown.',
-  'hardcoded-sleep-in-test': 'Test uses a hardcoded wall-clock sleep (setTimeout promise, sleep/delay/wait, page.waitForTimeout, or cy.wait(ms)) without fake timers, causing slow and flaky CI runs.',
+  'hardcoded-sleep-in-test': 'Test pauses for a hardcoded wall-clock delay (setTimeout Promise, sleep/delay/wait, timers/promises setTimeout, page.waitForTimeout, or cy.wait(ms)) without fake timers, causing slow and flaky CI runs.',
   'unjustified-suppression': 'Inline suppression comment is missing required justification reason.',
   'unused-suppression': 'Inline suppression comment does not match any active finding on the target line.',
 };

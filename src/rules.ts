@@ -6547,174 +6547,528 @@ export const negatedToThrowWithArgument: Rule = (context) => {
   return findings;
 };
 
-const SLEEP_HELPER_NAMES = new Set(['sleep', 'delay', 'wait']);
+const DIRECT_SLEEP_HELPERS = new Set(['sleep', 'delay', 'wait']);
+const TIMERS_PROMISES_SPECIFIERS = new Set(['timers/promises', 'node:timers/promises']);
+const TIMERS_SPECIFIERS = new Set(['timers', 'node:timers']);
 
-function extractPositiveNumberLiteral(expr: ts.Expression | undefined): number | null {
-  if (!expr) return null;
+interface TimersPromisesBindings {
+  readonly setTimeoutAliases: Set<string>;
+  readonly promisesNamespaces: Set<string>;
+  readonly timersNamespaces: Set<string>;
+}
+
+interface ParsedHardcodedSleep {
+  readonly ms: number;
+  readonly label: string;
+}
+
+function extractNumericLiteralValue(expr: ts.Expression): number | null {
   const unwrapped = unwrapTypeAndParens(expr);
   if (ts.isNumericLiteral(unwrapped)) {
     const val = Number(unwrapped.text);
-    return Number.isFinite(val) && val > 0 ? val : null;
+    return Number.isFinite(val) ? val : null;
   }
-  if (
-    ts.isBinaryExpression(unwrapped) &&
-    unwrapped.operatorToken.kind === ts.SyntaxKind.AsteriskToken
-  ) {
-    const left = extractPositiveNumberLiteral(unwrapped.left);
-    const right = extractPositiveNumberLiteral(unwrapped.right);
-    if (left !== null && right !== null) {
-      return left * right;
+  if (ts.isPrefixUnaryExpression(unwrapped)) {
+    if (unwrapped.operator === ts.SyntaxKind.PlusToken) {
+      return extractNumericLiteralValue(unwrapped.operand);
+    }
+    if (unwrapped.operator === ts.SyntaxKind.MinusToken) {
+      const inner = extractNumericLiteralValue(unwrapped.operand);
+      return inner !== null ? -inner : null;
+    }
+    return null;
+  }
+  if (ts.isBinaryExpression(unwrapped)) {
+    const left = extractNumericLiteralValue(unwrapped.left);
+    const right = extractNumericLiteralValue(unwrapped.right);
+    if (left === null || right === null) return null;
+    switch (unwrapped.operatorToken.kind) {
+      case ts.SyntaxKind.AsteriskToken:
+        return left * right;
+      case ts.SyntaxKind.PlusToken:
+        return left + right;
+      case ts.SyntaxKind.MinusToken:
+        return left - right;
+      case ts.SyntaxKind.SlashToken:
+        return right !== 0 ? left / right : null;
+      default:
+        return null;
     }
   }
   return null;
 }
 
-function fileEnablesFakeTimers(source: ts.SourceFile): boolean {
-  let found = false;
-  walk(source, (node) => {
-    if (found) return;
-    if (!ts.isCallExpression(node)) return;
-    const callee = unwrapTypeAndParens(node.expression);
-    if (ts.isIdentifier(callee) && callee.text === 'useFakeTimers') {
-      found = true;
-      return;
-    }
-    if (ts.isPropertyAccessExpression(callee)) {
-      const method = callee.name.text;
-      if (method === 'useFakeTimers') {
-        found = true;
-        return;
-      }
-      if (
-        method === 'clock' &&
-        ts.isIdentifier(callee.expression) &&
-        callee.expression.text === 'cy'
-      ) {
-        found = true;
-      }
-    }
-  });
-  return found;
+function extractPositiveNumberLiteral(expr: ts.Expression | undefined): number | null {
+  if (!expr) return null;
+  const val = extractNumericLiteralValue(expr);
+  return val !== null && Number.isFinite(val) && val > 0 ? val : null;
 }
 
-function detectPromiseTimeoutSleep(node: ts.NewExpression): number | null {
-  const callee = unwrapTypeAndParens(node.expression);
-  if (!ts.isIdentifier(callee) || callee.text !== 'Promise') return null;
-  const executor = node.arguments?.[0];
-  if (!executor) return null;
-  const unwrappedExec = unwrapTypeAndParens(executor);
-  if (!ts.isArrowFunction(unwrappedExec) && !ts.isFunctionExpression(unwrappedExec)) return null;
-
-  let delayMs: number | null = null;
-  walk(unwrappedExec.body, (inner) => {
-    if (delayMs !== null) return;
-    if (!ts.isCallExpression(inner)) return;
-    const innerCallee = unwrapTypeAndParens(inner.expression);
-    const isSetTimeout =
-      (ts.isIdentifier(innerCallee) && innerCallee.text === 'setTimeout') ||
-      (ts.isPropertyAccessExpression(innerCallee) && innerCallee.name.text === 'setTimeout');
-    if (!isSetTimeout) return;
-    delayMs = extractPositiveNumberLiteral(inner.arguments[1]);
-  });
-
-  return delayMs;
-}
-
-/**
- * Flags hardcoded wall-clock sleeps inside test bodies (`new Promise(r => setTimeout(r, 500))`,
- * `sleep(500)`, `delay(500)`, `wait(500)`, `page.waitForTimeout(500)`, `cy.wait(500)`,
- * or `timers.setTimeout(500)`) when fake timers are not enabled.
- *
- * Hardcoded sleeps slow down CI and introduce race-condition flakiness; zero-ms
- * macrotask flushes (`setTimeout(r, 0)`) are intentionally ignored.
- */
-export const hardcodedSleepInTest: Rule = (context) => {
-  if (fileEnablesFakeTimers(context.source)) {
-    return [];
+function unwrapVoidAndParens(expr: ts.Expression): ts.Expression {
+  let current = unwrapTypeAndParens(expr);
+  while (ts.isVoidExpression(current)) {
+    current = unwrapTypeAndParens(current.expression);
   }
+  return current;
+}
 
-  const findings: Finding[] = [];
+function extractSingleBodyExpression(body: ts.ConciseBody): ts.Expression | null {
+  if (!ts.isBlock(body)) {
+    return unwrapVoidAndParens(body);
+  }
+  if (body.statements.length !== 1) return null;
+  const only = body.statements[0];
+  if (!only) return null;
+  if (ts.isExpressionStatement(only)) {
+    return unwrapVoidAndParens(only.expression);
+  }
+  if (ts.isReturnStatement(only) && only.expression) {
+    return unwrapVoidAndParens(only.expression);
+  }
+  return null;
+}
 
-  walk(context.source, (node) => {
-    if (!isTestCall(node) || isCurriedCallPrefix(node)) return;
-    const body = bodyOf(node);
-    if (!body) return;
+function isPromiseConstructorExpr(expr: ts.Expression): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (ts.isIdentifier(unwrapped)) {
+    return unwrapped.text === 'Promise';
+  }
+  return (
+    ts.isPropertyAccessExpression(unwrapped) &&
+    unwrapped.name.text === 'Promise' &&
+    ts.isIdentifier(unwrapped.expression) &&
+    GLOBAL_TIMER_HOSTS.has(unwrapped.expression.text)
+  );
+}
 
-    function visitBody(inner: ts.Node): void {
-      if (inner !== body && isTestCall(inner)) return;
+function isSetTimeoutCalleeExpr(expr: ts.Expression): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (ts.isIdentifier(unwrapped)) {
+    return unwrapped.text === 'setTimeout';
+  }
+  return (
+    ts.isPropertyAccessExpression(unwrapped) &&
+    unwrapped.name.text === 'setTimeout' &&
+    ts.isIdentifier(unwrapped.expression) &&
+    GLOBAL_TIMER_HOSTS.has(unwrapped.expression.text)
+  );
+}
 
-      if (ts.isNewExpression(inner)) {
-        const delayMs = detectPromiseTimeoutSleep(inner);
-        if (delayMs !== null) {
-          findings.push(
-            finding(
-              context,
-              inner,
-              'hardcoded-sleep-in-test',
-              'P2',
-              `Hardcoded sleep of ${delayMs}ms via new Promise(setTimeout) makes the test slow and flaky under CI load.`,
-              'Replace fixed wall-clock sleeps with deterministic polling (waitFor, expect.poll), explicit events, or fake timers (jest.useFakeTimers() / vi.useFakeTimers()).',
-            ),
-          );
-          return;
+function isResolveTimerCallback(expr: ts.Expression, resolveName: string): boolean {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (ts.isIdentifier(unwrapped)) {
+    return unwrapped.text === resolveName;
+  }
+  if (ts.isArrowFunction(unwrapped) || ts.isFunctionExpression(unwrapped)) {
+    const single = extractSingleBodyExpression(unwrapped.body);
+    if (!single || !ts.isCallExpression(single)) return false;
+    const innerCallee = unwrapTypeAndParens(single.expression);
+    return ts.isIdentifier(innerCallee) && innerCallee.text === resolveName;
+  }
+  if (ts.isCallExpression(unwrapped)) {
+    const bindCallee = unwrapTypeAndParens(unwrapped.expression);
+    if (ts.isPropertyAccessExpression(bindCallee) && bindCallee.name.text === 'bind') {
+      const bindReceiver = unwrapTypeAndParens(bindCallee.expression);
+      return ts.isIdentifier(bindReceiver) && bindReceiver.text === resolveName;
+    }
+  }
+  return false;
+}
+
+function parsePromiseSleepExpression(node: ts.NewExpression): ParsedHardcodedSleep | null {
+  if (!isPromiseConstructorExpr(node.expression)) return null;
+  const executorArg = node.arguments?.[0];
+  if (!executorArg) return null;
+
+  const executor = unwrapTypeAndParens(executorArg);
+  if (!ts.isArrowFunction(executor) && !ts.isFunctionExpression(executor)) return null;
+
+  const resolveParam = executor.parameters[0];
+  if (!resolveParam || !ts.isIdentifier(resolveParam.name)) return null;
+  const resolveName = resolveParam.name.text;
+
+  const singleExpr = extractSingleBodyExpression(executor.body);
+  if (!singleExpr || !ts.isCallExpression(singleExpr)) return null;
+  if (!isSetTimeoutCalleeExpr(singleExpr.expression)) return null;
+
+  const callbackArg = singleExpr.arguments[0];
+  const delayArg = singleExpr.arguments[1];
+  if (!callbackArg) return null;
+
+  const ms = extractPositiveNumberLiteral(delayArg);
+  if (ms === null) return null;
+  if (!isResolveTimerCallback(callbackArg, resolveName)) return null;
+
+  return {
+    ms,
+    label: `new Promise((${resolveName}) => setTimeout(..., ${ms}))`,
+  };
+}
+
+function extractRequireSpecifier(expr: ts.Expression): string | null {
+  const unwrapped = unwrapTypeAndParens(expr);
+  if (!ts.isCallExpression(unwrapped) || unwrapped.arguments.length !== 1) return null;
+  const callee = unwrapTypeAndParens(unwrapped.expression);
+  if (!ts.isIdentifier(callee) || callee.text !== 'require') return null;
+  const firstArg = unwrapped.arguments[0];
+  if (!firstArg) return null;
+  const spec = unwrapTypeAndParens(firstArg);
+  return ts.isStringLiteralLike(spec) ? spec.text : null;
+}
+
+function collectTimersPromisesBindings(source: ts.SourceFile): TimersPromisesBindings {
+  const setTimeoutAliases = new Set<string>();
+  const promisesNamespaces = new Set<string>(['timers', 'timersPromises', 'timerPromises']);
+  const timersNamespaces = new Set<string>(['timers']);
+
+  for (const stmt of source.statements) {
+    if (
+      ts.isImportDeclaration(stmt) &&
+      ts.isStringLiteral(stmt.moduleSpecifier) &&
+      stmt.importClause
+    ) {
+      const spec = stmt.moduleSpecifier.text;
+      const bindings = stmt.importClause.namedBindings;
+      if (TIMERS_PROMISES_SPECIFIERS.has(spec)) {
+        if (stmt.importClause.name) {
+          promisesNamespaces.add(stmt.importClause.name.text);
         }
-      }
-
-      if (ts.isCallExpression(inner)) {
-        const callee = unwrapTypeAndParens(inner.expression);
-        if (ts.isIdentifier(callee) && SLEEP_HELPER_NAMES.has(callee.text)) {
-          const delayMs = extractPositiveNumberLiteral(inner.arguments[0]);
-          if (delayMs !== null) {
-            findings.push(
-              finding(
-                context,
-                inner,
-                'hardcoded-sleep-in-test',
-                'P2',
-                `Hardcoded sleep of ${delayMs}ms via ${callee.text}(${delayMs}) introduces timing flakiness and slows the test suite.`,
-                'Await a deterministic state change (waitFor, locator assertions, resolved promise) or enable fake timers instead of sleeping.',
-              ),
-            );
-            return;
+        if (bindings && ts.isNamespaceImport(bindings)) {
+          promisesNamespaces.add(bindings.name.text);
+        } else if (bindings && ts.isNamedImports(bindings)) {
+          for (const el of bindings.elements) {
+            const importedName = el.propertyName?.text ?? el.name.text;
+            if (importedName === 'setTimeout') {
+              setTimeoutAliases.add(el.name.text);
+            }
           }
         }
-
-        if (ts.isPropertyAccessExpression(callee)) {
-          const method = callee.name.text;
-          const receiver = unwrapTypeAndParens(callee.expression);
-          const isPlaywrightTimeout = method === 'waitForTimeout';
-          const isCypressNumericWait =
-            method === 'wait' && ts.isIdentifier(receiver) && receiver.text === 'cy';
-          const isTimersPromisesSleep =
-            method === 'setTimeout' &&
-            ts.isIdentifier(receiver) &&
-            (receiver.text === 'timers' || receiver.text === 'timersPromises');
-
-          if (isPlaywrightTimeout || isCypressNumericWait || isTimersPromisesSleep) {
-            const delayMs = extractPositiveNumberLiteral(inner.arguments[0]);
-            if (delayMs !== null) {
-              findings.push(
-                finding(
-                  context,
-                  inner,
-                  'hardcoded-sleep-in-test',
-                  'P2',
-                  `Hardcoded sleep of ${delayMs}ms via ${callee.getText(context.source)}(${delayMs}) causes flaky timing assumptions in CI.`,
-                  'Wait on an explicit condition, network alias, or web-first assertion instead of a fixed millisecond timeout.',
-                ),
-              );
-              return;
+      } else if (TIMERS_SPECIFIERS.has(spec)) {
+        if (stmt.importClause.name) {
+          timersNamespaces.add(stmt.importClause.name.text);
+        }
+        if (bindings && ts.isNamespaceImport(bindings)) {
+          timersNamespaces.add(bindings.name.text);
+        } else if (bindings && ts.isNamedImports(bindings)) {
+          for (const el of bindings.elements) {
+            const importedName = el.propertyName?.text ?? el.name.text;
+            if (importedName === 'promises') {
+              promisesNamespaces.add(el.name.text);
             }
           }
         }
       }
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (!decl.initializer) continue;
+        const init = unwrapTypeAndParens(decl.initializer);
+        const directSpec = extractRequireSpecifier(init);
+        if (directSpec !== null) {
+          if (TIMERS_PROMISES_SPECIFIERS.has(directSpec)) {
+            if (ts.isIdentifier(decl.name)) {
+              promisesNamespaces.add(decl.name.text);
+            } else if (ts.isObjectBindingPattern(decl.name)) {
+              for (const el of decl.name.elements) {
+                if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue;
+                const propKey = el.propertyName ? staticMemberKey(el.propertyName) : el.name.text;
+                if (propKey === 'setTimeout') {
+                  setTimeoutAliases.add(el.name.text);
+                }
+              }
+            }
+          } else if (TIMERS_SPECIFIERS.has(directSpec)) {
+            if (ts.isIdentifier(decl.name)) {
+              timersNamespaces.add(decl.name.text);
+            } else if (ts.isObjectBindingPattern(decl.name)) {
+              for (const el of decl.name.elements) {
+                if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue;
+                const propKey = el.propertyName ? staticMemberKey(el.propertyName) : el.name.text;
+                if (propKey === 'promises') {
+                  promisesNamespaces.add(el.name.text);
+                }
+              }
+            }
+          }
+        } else if (ts.isPropertyAccessExpression(init) && init.name.text === 'promises') {
+          const baseSpec = extractRequireSpecifier(init.expression);
+          if (baseSpec !== null && TIMERS_SPECIFIERS.has(baseSpec)) {
+            if (ts.isIdentifier(decl.name)) {
+              promisesNamespaces.add(decl.name.text);
+            } else if (ts.isObjectBindingPattern(decl.name)) {
+              for (const el of decl.name.elements) {
+                if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue;
+                const propKey = el.propertyName ? staticMemberKey(el.propertyName) : el.name.text;
+                if (propKey === 'setTimeout') {
+                  setTimeoutAliases.add(el.name.text);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 
-      inner.forEachChild(visitBody);
+  return { setTimeoutAliases, promisesNamespaces, timersNamespaces };
+}
+
+function isMockFactoryCallExpr(expr: ts.CallExpression): boolean {
+  const callee = unwrapTypeAndParens(expr.expression);
+  if (!ts.isPropertyAccessExpression(callee)) return false;
+  const receiver = unwrapTypeAndParens(callee.expression);
+  if (!ts.isIdentifier(receiver)) return false;
+  const host = receiver.text;
+  const method = callee.name.text;
+  if (TEST_FRAMEWORK_GLOBALS.has(host) && method === 'fn') return true;
+  if (host === 'sinon' && (method === 'fn' || method === 'spy' || method === 'stub')) return true;
+  return false;
+}
+
+function isMockFactoryExpression(expr: ts.Expression): boolean {
+  let current = unwrapTypeAndParens(expr);
+  while (ts.isCallExpression(current)) {
+    if (isMockFactoryCallExpr(current)) return true;
+    const callee = unwrapTypeAndParens(current.expression);
+    if (!ts.isPropertyAccessExpression(callee)) break;
+    current = unwrapTypeAndParens(callee.expression);
+  }
+  return false;
+}
+
+function collectMockedBindingNames(
+  statements: ts.NodeArray<ts.Statement>,
+  inherited: ReadonlySet<string>,
+): Set<string> {
+  const mocked = new Set(inherited);
+  for (const stmt of statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer && isMockFactoryExpression(decl.initializer)) {
+          mocked.add(decl.name.text);
+        }
+      }
+    }
+  }
+  return mocked;
+}
+
+function parseSleepHelperCall(
+  node: ts.CallExpression,
+  source: ts.SourceFile,
+  bindings: TimersPromisesBindings,
+  mockedNames: ReadonlySet<string>,
+): ParsedHardcodedSleep | null {
+  const callee = unwrapTypeAndParens(node.expression);
+
+  if (ts.isIdentifier(callee)) {
+    const name = callee.text;
+    if (mockedNames.has(name)) return null;
+    if (
+      !DIRECT_SLEEP_HELPERS.has(name) &&
+      name !== 'setTimeout' &&
+      !bindings.setTimeoutAliases.has(name)
+    ) {
+      return null;
+    }
+    const ms = extractPositiveNumberLiteral(node.arguments[0]);
+    if (ms === null) return null;
+    return { ms, label: `${name}(${ms})` };
+  }
+
+  if (ts.isPropertyAccessExpression(callee)) {
+    const method = callee.name.text;
+    const receiver = unwrapTypeAndParens(callee.expression);
+
+    if (method === 'waitForTimeout') {
+      const ms = extractPositiveNumberLiteral(node.arguments[0]);
+      if (ms === null) return null;
+      return { ms, label: `${callee.getText(source)}(${ms})` };
     }
 
-    visitBody(body);
-  });
+    if (
+      method === 'wait' &&
+      ts.isIdentifier(receiver) &&
+      receiver.text === 'cy' &&
+      !mockedNames.has('cy')
+    ) {
+      const ms = extractPositiveNumberLiteral(node.arguments[0]);
+      if (ms === null) return null;
+      return { ms, label: `cy.wait(${ms})` };
+    }
 
+    if (method === 'setTimeout') {
+      if (
+        ts.isIdentifier(receiver) &&
+        bindings.promisesNamespaces.has(receiver.text) &&
+        !mockedNames.has(receiver.text)
+      ) {
+        const ms = extractPositiveNumberLiteral(node.arguments[0]);
+        if (ms === null) return null;
+        return { ms, label: `${receiver.text}.setTimeout(${ms})` };
+      }
+      if (ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'promises') {
+        const root = unwrapTypeAndParens(receiver.expression);
+        if (
+          ts.isIdentifier(root) &&
+          bindings.timersNamespaces.has(root.text) &&
+          !mockedNames.has(root.text)
+        ) {
+          const ms = extractPositiveNumberLiteral(node.arguments[0]);
+          if (ms === null) return null;
+          return { ms, label: `${root.text}.promises.setTimeout(${ms})` };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Flags hardcoded real wall-clock sleeps inside `it`/`test` bodies:
+ * `new Promise((resolve) => setTimeout(resolve, ms))` (or `setTimeout(() => resolve(), ms)`),
+ * direct helper calls `sleep(ms)` / `delay(ms)` / `wait(ms)` / `timers/promises`
+ * `setTimeout(ms)` (`timersPromises.setTimeout(ms)`, `timers.promises.setTimeout(ms)`),
+ * `page.waitForTimeout(ms)`, and `cy.wait(ms)` with positive numeric literal `ms > 0`.
+ *
+ * Exempts tests/suites where fake timers (`jest.useFakeTimers()`, `vi.useFakeTimers()`,
+ * `sinon.useFakeTimers()`, `cy.clock()`, etc.) are active and 0ms macrotask flushes.
+ */
+export const hardcodedSleepInTest: Rule = (context) => {
+  const findings: Finding[] = [];
+  const timersBindings = collectTimersPromisesBindings(context.source);
+
+  function isFakeTimersActiveAt(
+    baseState: ClockMockState,
+    events: readonly ClockControlEvent[],
+    targetPos: number,
+    testAdvancesFakeTimers: boolean,
+  ): boolean {
+    const state = cloneClockMockState(baseState);
+    let sawDisableBefore = false;
+    for (const ev of events) {
+      if (ev.pos >= targetPos) break;
+      applyClockControlEffect(state, ev.effect);
+      if (ev.effect === 'disableFakeTimers' || ev.effect === 'restoreAllSinon') {
+        sawDisableBefore = true;
+      } else if (ev.effect === 'enableFakeTimers') {
+        sawDisableBefore = false;
+      }
+    }
+    if (state.fakeTimers) return true;
+    return !sawDisableBefore && testAdvancesFakeTimers;
+  }
+
+  function inspectTest(
+    testNode: ts.CallExpression,
+    suiteState: ClockMockState,
+    inheritedHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+    inheritedFakeVars: ReadonlySet<string>,
+    inheritedMocked: ReadonlySet<string>,
+  ): void {
+    const testFn = testCallbackOf(testNode);
+    if (!testFn) return;
+
+    const testBody = testFn.body;
+    const localHelpers = ts.isBlock(testBody)
+      ? collectLocalFunctions(testBody.statements, inheritedHelpers)
+      : inheritedHelpers;
+    const testMocked = ts.isBlock(testBody)
+      ? collectMockedBindingNames(testBody.statements, inheritedMocked)
+      : inheritedMocked;
+    const testFakeVars = new Set(inheritedFakeVars);
+    const events = collectClockEvents(testBody, localHelpers, testFakeVars, 'test').sort(
+      (a, b) => a.pos - b.pos,
+    );
+    const testAdvancesTimers = advancesFakeTimers(testBody);
+    const title = titleOf(testNode);
+
+    function recordSleep(reportNode: ts.Node, parsed: ParsedHardcodedSleep): void {
+      if (isFakeTimersActiveAt(suiteState, events, reportNode.getStart(), testAdvancesTimers)) {
+        return;
+      }
+      findings.push(
+        finding(
+          context,
+          reportNode,
+          'hardcoded-sleep-in-test',
+          'P2',
+          `Test "${title}" uses a hardcoded wall-clock sleep of ${parsed.ms}ms via ${parsed.label}, slowing tests and causing CI flakiness.`,
+          'Replace fixed wall-clock sleeps with fake timers (jest.useFakeTimers() / vi.useFakeTimers() + advanceTimersByTime), condition polling (waitFor / expect.poll), or a 0ms tick flush.',
+        ),
+      );
+    }
+
+    function visitBody(inner: ts.Node, activeMocked: ReadonlySet<string>): void {
+      if (inner !== testBody && ts.isCallExpression(inner) && !isCurriedCallPrefix(inner)) {
+        if (isTestCall(inner) || isSuiteCall(inner)) return;
+      }
+
+      const nextMocked =
+        inner !== testBody && ts.isBlock(inner)
+          ? collectMockedBindingNames(inner.statements, activeMocked)
+          : activeMocked;
+
+      if (ts.isNewExpression(inner)) {
+        const parsed = parsePromiseSleepExpression(inner);
+        if (parsed) {
+          recordSleep(inner, parsed);
+          return;
+        }
+      } else if (ts.isCallExpression(inner)) {
+        const parsed = parseSleepHelperCall(inner, context.source, timersBindings, nextMocked);
+        if (parsed) {
+          recordSleep(inner, parsed);
+          return;
+        }
+      }
+
+      inner.forEachChild((child) => visitBody(child, nextMocked));
+    }
+
+    visitBody(testBody, testMocked);
+  }
+
+  function inspectScope(
+    scopeRoot: ts.SourceFile | ts.Block,
+    inheritedState: ClockMockState,
+    inheritedHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+    inheritedFakeVars: ReadonlySet<string>,
+    inheritedMocked: ReadonlySet<string>,
+  ): void {
+    const localHelpers = collectLocalFunctions(scopeRoot.statements, inheritedHelpers);
+    const scopeMocked = collectMockedBindingNames(scopeRoot.statements, inheritedMocked);
+    const scopeFakeVars = new Set(inheritedFakeVars);
+    const scopeEvents = collectClockEvents(scopeRoot, localHelpers, scopeFakeVars, 'scope').sort(
+      (a, b) => a.pos - b.pos,
+    );
+    const scopeState = cloneClockMockState(inheritedState);
+    for (const ev of scopeEvents) {
+      applyClockControlEffect(scopeState, ev.effect);
+    }
+
+    function visit(node: ts.Node): void {
+      if (node !== scopeRoot && ts.isCallExpression(node) && !isCurriedCallPrefix(node)) {
+        if (clockHookKindOf(node) !== null) return;
+        if (isSuiteCall(node)) {
+          const suiteBody = bodyOf(node);
+          if (suiteBody && ts.isBlock(suiteBody)) {
+            inspectScope(suiteBody, scopeState, localHelpers, scopeFakeVars, scopeMocked);
+          }
+          return;
+        }
+        if (isTestCall(node)) {
+          inspectTest(node, scopeState, localHelpers, scopeFakeVars, scopeMocked);
+          return;
+        }
+      }
+      node.forEachChild(visit);
+    }
+
+    visit(scopeRoot);
+  }
+
+  inspectScope(context.source, emptyClockMockState(), new Map(), new Set(), new Set());
   return findings;
 };
 
